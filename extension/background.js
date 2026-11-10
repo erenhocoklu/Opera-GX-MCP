@@ -48,10 +48,13 @@ function clickByName(target) {
     return out;
   }
 
-  const candidates = deepQueryAll(
-    'a, button, [role="button"], input[type="button"], input[type="submit"], input[type="reset"]',
-    document
-  );
+  // Selectors live INSIDE clickByName: executeScript ships only this function's
+  // body to the page, so a top-level const in background.js would not exist there.
+  const SEMANTIC = 'a, button, [role="button"], input[type="button"], input[type="submit"], input[type="reset"]';
+  // Not semantic, but built to be clicked: ARIA widgets (Teams tabs, menus, lists).
+  const ARIA = '[role="tab"], [role="menuitem"], [role="option"], [role="link"], [role="checkbox"]';
+
+  const candidates = deepQueryAll(SEMANTIC, document);
 
   const accName = (el) =>
     (el.getAttribute("aria-label") ||
@@ -67,11 +70,94 @@ function clickByName(target) {
   };
 
   const els = candidates.filter(visible);
+  const norm = (s) => s.replace(/\s+/g, " ").trim().toLowerCase();
+  const wantedNorm = norm(target);
+  const area = (el) => { const r = el.getBoundingClientRect(); return r.width * r.height; };
+  // Innermost wins: "<=" lets a later (deeper) element beat an equal-size ancestor.
+  const smallest = (list) => list.reduce((best, el) => (!best || area(el) <= area(best) ? el : best), null);
 
+  // Every exact tier runs before today's substring step (tier 4), so an exact
+  // "Past due" tab beats a "You have past due assignments" banner.
+  // The new tiers (2, 3, 5) only ever match exact text.
+  let tier = 1; // semantic, exact (today)
   let match = els.find((el) => accName(el).toLowerCase() === wanted);
-  if (!match) match = els.find((el) => accName(el).toLowerCase().includes(wanted));
+
+  if (!match) {
+    tier = 2; // ARIA widget, tabindex or onclick element, exact
+    match = smallest(deepQueryAll(ARIA + ", [tabindex], [onclick]", document)
+      .filter((el) => visible(el) && norm(accName(el)) === wantedNorm));
+  }
+
+  let textHits = [];
+  if (!match) {
+    // Visible elements whose visible text is exactly the target. textContent is a
+    // cheap pre-filter, so innerText (forces layout) only runs on the few ancestors holding the text.
+    textHits = deepQueryAll("*", document).filter((el) =>
+      norm(el.textContent || "").includes(wantedNorm) &&
+      norm(el.innerText || "") === wantedNorm &&
+      visible(el));
+    // Looks clickable: pointer cursor (inherited, so a card's title span has it) or
+    // inside a clickable element. tabindex is left out of the ancestor check: apps put
+    // it on big containers like <main>, which would make all their text "clickable".
+    tier = 3;
+    match = smallest(textHits.filter((el) =>
+      getComputedStyle(el).cursor === "pointer" || el.closest(SEMANTIC + ", " + ARIA + ", [onclick]")));
+  }
+
+  if (!match) {
+    tier = 4; // semantic, substring (today)
+    match = els.find((el) => accName(el).toLowerCase().includes(wanted));
+  }
+
+  if (!match) {
+    tier = 5; // last resort: any visible exact-text element
+    match = smallest(textHits);
+  }
 
   if (!match) return { clicked: false, reason: 'no clickable element matching "' + target + '"' };
+
+  // Describe the hit BEFORE clicking: the click may re-render or remove it.
+  const desc = (el) => {
+    const role = el.getAttribute("role");
+    return el.tagName.toLowerCase() + (role ? " role=" + role : "") +
+      ' "' + accName(el).replace(/\s+/g, " ").slice(0, 80) + '"';
+  };
+  let hit = desc(match) + " (tier " + tier + ")";
+
+  // Text tiers (3, 5) act like a real mouse: click whatever sits on top of the
+  // text's center (cards often lay an invisible click layer over their content)
+  // and give every event that position (some handlers drop clicks at 0,0).
+  // Tiers 1, 2 and 4 keep the original sequence below, untouched.
+  if (tier === 3 || tier === 5) {
+    let r = match.getBoundingClientRect();
+    if (r.top < 0 || r.left < 0 || r.bottom > innerHeight || r.right > innerWidth) {
+      match.scrollIntoView({ block: "center", inline: "center" });
+      r = match.getBoundingClientRect();
+    }
+    const x = r.left + r.width / 2;
+    const y = r.top + r.height / 2;
+    const root = match.getRootNode();
+    const topEl = (root.elementFromPoint && root.elementFromPoint(x, y)) || match;
+    if (topEl !== match) hit += " -> on top: " + desc(topEl);
+
+    const at = { bubbles: true, cancelable: true, composed: true, view: window,
+      clientX: x, clientY: y, screenX: screenX + x, screenY: screenY + y, button: 0 };
+    const ptr = { ...at, pointerId: 1, isPrimary: true, pointerType: "mouse" };
+    // A real mouse press focuses the nearest focusable ancestor (tabindex=-1 counts).
+    // Doing the same lets press_key("Enter") reach cards that open from the keyboard.
+    const focusTo = topEl.closest('a[href], button, input, select, textarea, [tabindex], [contenteditable="true"]') || topEl;
+    focusTo.focus();
+    if (focusTo !== topEl) hit += " -> focus: " + desc(focusTo);
+    try {
+      topEl.dispatchEvent(new PointerEvent("pointerdown", { ...ptr, buttons: 1 }));
+      topEl.dispatchEvent(new MouseEvent("mousedown", { ...at, buttons: 1, detail: 1 }));
+      topEl.dispatchEvent(new PointerEvent("pointerup", ptr));
+      topEl.dispatchEvent(new MouseEvent("mouseup", { ...at, detail: 1 }));
+    } catch (e) { /* PointerEvent unsupported - the click below still fires */ }
+    // Dispatched, not .click(): .click() always reports position 0,0.
+    topEl.dispatchEvent(new MouseEvent("click", { ...at, detail: 1 }));
+    return { clicked: true, name: hit };
+  }
 
   // Fire a real pointer + mouse sequence, not just element.click(). Many modern
   // UIs (LinkedIn's composer, custom menus) open on pointerdown/mousedown and
@@ -86,7 +172,7 @@ function clickByName(target) {
     match.dispatchEvent(new MouseEvent("mouseup", evOpts));
   } catch (e) { /* PointerEvent unsupported - the native click below still fires */ }
   match.click();
-  return { clicked: true, name: accName(match) };
+  return { clicked: true, name: hit };
 }
 
 function fillByName(target, value) {

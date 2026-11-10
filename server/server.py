@@ -125,9 +125,17 @@ async def screenshot() -> Image:
 
 @mcp.tool()
 async def click(target: str) -> str:
-    """Clicks the first visible clickable element (link, button, or role=button)
-    whose accessible name matches `target` - exact match first, then substring,
-    case-insensitive."""
+    """Clicks a visible element by name, case-insensitive. First hit wins:
+    1 link/button/role=button, exact name; 2 role=tab/menuitem/option/link/
+    checkbox, [tabindex] or [onclick], exact; 3 exact visible text that looks
+    clickable (pointer cursor or inside a clickable element); 4 link/button/
+    role=button, substring; 5 any exact visible text. Returns what was hit,
+    e.g. 'span "Past due" (tier 3)' - check it to catch a wrong hit.
+    Text tiers (3, 5) click like a real mouse and focus the nearest focusable
+    ancestor ('-> focus: ...'). If a card or list item does not react, call
+    press_key("Enter") right after: it lands on that focused element.
+    Background tabs may not redraw after a click: call screenshot to force a
+    frame before get_page_text."""
     try:
         result = await send_command("click", {"target": target})
         return f"clicked: {result.get('data')}"
