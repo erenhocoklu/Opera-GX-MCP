@@ -2,6 +2,7 @@ const WS_URL = "ws://localhost:7865";
 let ws = null;
 
 function connect() {
+  if (ws && ws.readyState <=1 )return; 
   ws = new WebSocket(WS_URL);
 
   ws.onopen = () => {
@@ -472,4 +473,8 @@ function sendResponse(id, data, error) {
   ws.send(JSON.stringify(response));
 }
 
+
+chrome.runtime.onStartup.addListener(connect);            // Opera opens -> wake up -> connect
+chrome.alarms.create("wake", { periodInMinutes: 0.5 });   // alarm rings every 30 seconds
+chrome.alarms.onAlarm.addListener(connect);      		  // alarm rings -> connect (does nothing if already connected)
 connect();
