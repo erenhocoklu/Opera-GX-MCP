@@ -332,6 +332,27 @@ function withTargetTab(cb) {
   });
 }
 
+// Makes a hidden tab draw one frame, so callbacks waiting for the next frame
+// (requestAnimationFrame, React commits) run and the DOM catches up. Same trick
+// as the screenshot tool (debugger capture forces a frame), but only 1x1 pixel.
+// Always calls done(), even if the debugger can't attach.
+function flushFrame(tabId, done) {
+  const dbg = { tabId: tabId };
+  chrome.debugger.attach(dbg, "1.3", () => {
+    if (chrome.runtime.lastError) { done(); return; }
+    chrome.debugger.sendCommand(dbg, "Emulation.setFocusEmulationEnabled", { enabled: true }, () => {
+      void chrome.runtime.lastError;
+      setTimeout(() => {
+        chrome.debugger.sendCommand(dbg, "Page.captureScreenshot",
+          { format: "jpeg", quality: 10, clip: { x: 0, y: 0, width: 1, height: 1, scale: 1 } }, () => {
+            void chrome.runtime.lastError;   // the image is thrown away, only the frame matters
+            chrome.debugger.detach(dbg, () => { void chrome.runtime.lastError; setTimeout(done, 200); });
+          });
+      }, 500);
+    });
+  });
+}
+
 function handleCommand(msg) {
   const { id, action, params } = msg;
 
@@ -383,23 +404,22 @@ function handleCommand(msg) {
 
   } else if (action === "get_page_text") {
     withTargetTab((tab, lostPin) => {
-      if (tab) {
-        chrome.scripting.executeScript(
-          {
-            target: { tabId: tab.id },
-            func: () => document.body.innerText
-          },
-          (results) => {
-            if (results && results[0]) {
-              sendResponse(id, results[0].result);
-            } else {
-              sendResponse(id, null, "could not read page text");
-            }
-          }
-        );
-      } else {
-        sendResponse(id, null, lostPin || "no target tab found");
-      }
+      if (!tab) { sendResponse(id, null, lostPin || "no target tab found"); return; }
+      const read = (cb) => chrome.scripting.executeScript(
+        {
+          target: { tabId: tab.id },
+          func: () => ({ text: document.body.innerText, hidden: document.visibilityState !== "visible" })
+        },
+        (results) => cb(chrome.runtime.lastError || !results || !results[0] ? null : results[0].result)
+      );
+      read((first) => {
+        if (!first) { sendResponse(id, null, "could not read page text"); return; }
+        if (!first.hidden) { sendResponse(id, first.text); return; }
+        // Hidden tab (background, or Opera covered): apps that render on animation
+        // frames (Teams Assignments tabs) keep the old view in the DOM until a frame
+        // is drawn. Force one, then read again; if that fails, return the first read.
+        flushFrame(tab.id, () => read((second) => sendResponse(id, (second || first).text)));
+      });
     });
 
   } else if (action === "screenshot") {

@@ -110,7 +110,9 @@ async def navigate(url: str) -> str:
 
 @mcp.tool()
 async def get_page_text() -> str:
-    """Returns the text content of the active Opera GX tab."""
+    """Returns the text content of the active Opera GX tab (or the pinned tab).
+    On a hidden/background tab it forces one redraw first, so the text matches
+    what a click just changed."""
     result = await send_command("get_page_text")
     return result.get("data", "no response")
 
@@ -134,8 +136,8 @@ async def click(target: str) -> str:
     Text tiers (3, 5) click like a real mouse and focus the nearest focusable
     ancestor ('-> focus: ...'). If a card or list item does not react, call
     press_key("Enter") right after: it lands on that focused element.
-    Background tabs may not redraw after a click: call screenshot to force a
-    frame before get_page_text."""
+    To see the result, call get_page_text: it redraws a background tab first,
+    so no screenshot is needed."""
     try:
         result = await send_command("click", {"target": target})
         return f"clicked: {result.get('data')}"
