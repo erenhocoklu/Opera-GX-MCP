@@ -13,7 +13,7 @@ function connect() {
     const msg = JSON.parse(event.data);
     if (msg.type === "heartbeat") return;   // keepalive from relay, ignore
     console.log("[opera-mcp] received:", msg);
-    handleCommand(msg);
+    pinReady.then(() => handleCommand(msg));   // after a worker restart, load the saved pin first
   };
 
   ws.onclose = () => {
@@ -296,27 +296,40 @@ function fillByName(target, value) {
 
 // M9 pinned target. When set, tools act on THIS tab instead of the focused one,
 // so Claude can drive a background tab / separate window while you keep working.
+// MV3 may restart this worker at any time, which resets these variables, so the
+// pin is also kept in storage.session (survives worker restarts, cleared when
+// Opera closes). Without it, a lost pin sent a click to Eren's active tab (2026-11-19).
 let pinnedTabId = null;
 let pinnedWindowId = null;
+const pinReady = chrome.storage.session.get("pin").then((data) => {
+  if (data.pin) { pinnedTabId = data.pin.tabId; pinnedWindowId = data.pin.windowId; }
+}).catch(() => {});
 
-// Resolves the tab tools should act on: the pinned tab if set and still alive,
-// otherwise the focused window's active tab. If the pinned tab was closed, it
-// silently forgets the pin and falls back to the active tab.
+function setPin(tabId, windowId) {
+  pinnedTabId = tabId;
+  pinnedWindowId = windowId;
+  if (tabId === null) chrome.storage.session.remove("pin");
+  else chrome.storage.session.set({ pin: { tabId: tabId, windowId: windowId } });
+}
 
+// Resolves the tab tools should act on: the pinned tab if one is set, otherwise
+// the focused window's active tab. If the pinned tab is gone (closed, or Opera
+// gave it a new id) it does NOT fall back: the active tab is whatever Eren is
+// working in. Tools get an error instead, until pin_new_tab / pin_new_window /
+// unpin / close_tab replaces or clears the dead pin.
 function withTargetTab(cb) {
-  if (pinnedTabId !== null) {
-    chrome.tabs.get(pinnedTabId, (tab) => {
-      if (chrome.runtime.lastError || !tab) {
-        pinnedTabId = null;
-        pinnedWindowId = null;
-        chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => cb(tabs[0] || null));
-      } else {
-        cb(tab);
-      }
-    });
-  } else {
+  if (pinnedTabId === null) {
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => cb(tabs[0] || null));
+    return;
   }
+  chrome.tabs.get(pinnedTabId, (tab) => {
+    if (chrome.runtime.lastError || !tab) {
+      cb(null, "pinned tab " + pinnedTabId + " is gone - refusing to act on the active tab instead. " +
+        "Call pin_new_tab to open a new one, or unpin to act on the focused tab.");
+    } else {
+      cb(tab);
+    }
+  });
 }
 
 function handleCommand(msg) {
@@ -327,22 +340,19 @@ function handleCommand(msg) {
 
   } else if (action === "pin_new_tab") {
     chrome.tabs.create({ url: (params && params.url) || "about:blank", active: false }, (tab) => {
-      pinnedTabId = tab.id;
-      pinnedWindowId = tab.windowId;
+      setPin(tab.id, tab.windowId);
       sendResponse(id, "pinned new background tab " + tab.id + " in current window");
     });
 
   } else if (action === "pin_new_window") {
     chrome.windows.create({ url: (params && params.url) || "about:blank", focused: false }, (win) => {
       const tab = win.tabs[0];
-      pinnedTabId = tab.id;
-      pinnedWindowId = win.id;
+      setPin(tab.id, win.id);
       sendResponse(id, "pinned tab " + tab.id + " in new window " + win.id);
     });
 
   } else if (action === "unpin") {
-    pinnedTabId = null;
-    pinnedWindowId = null;
+    setPin(null, null);
     sendResponse(id, "unpinned - tools now act on the focused tab");
 
   } else if (action === "close_tab") {
@@ -351,8 +361,7 @@ function handleCommand(msg) {
     } else {
       const tabToClose = pinnedTabId;
       chrome.tabs.remove(tabToClose, () => {
-        pinnedTabId = null;
-        pinnedWindowId = null;
+        setPin(null, null);
         if (chrome.runtime.lastError) {
           sendResponse(id, null, chrome.runtime.lastError.message);
         } else {
@@ -362,18 +371,18 @@ function handleCommand(msg) {
     }
 
   } else if (action === "navigate") {
-    withTargetTab((tab) => {
+    withTargetTab((tab, lostPin) => {
       if (tab) {
         chrome.tabs.update(tab.id, { url: params.url }, () => {
           sendResponse(id, "navigated to " + params.url);
         });
       } else {
-        sendResponse(id, null, "no target tab found");
+        sendResponse(id, null, lostPin || "no target tab found");
       }
     });
 
   } else if (action === "get_page_text") {
-    withTargetTab((tab) => {
+    withTargetTab((tab, lostPin) => {
       if (tab) {
         chrome.scripting.executeScript(
           {
@@ -389,13 +398,13 @@ function handleCommand(msg) {
           }
         );
       } else {
-        sendResponse(id, null, "no target tab found");
+        sendResponse(id, null, lostPin || "no target tab found");
       }
     });
 
   } else if (action === "screenshot") {
-    withTargetTab((tab) => {
-      if (!tab) { sendResponse(id, null, "no target tab found"); return; }
+    withTargetTab((tab, lostPin) => {
+      if (!tab) { sendResponse(id, null, lostPin || "no target tab found"); return; }
       const dbg = { tabId: tab.id };
       // Attach the DevTools debugger to THIS tab, ask its renderer to draw a
       // frame directly (works even when the tab is hidden/background), then
@@ -433,8 +442,8 @@ function handleCommand(msg) {
     });
 	
   } else if (action === "click") {
-    withTargetTab((tab) => {
-      if (!tab) { sendResponse(id, null, "no target tab found"); return; }
+    withTargetTab((tab, lostPin) => {
+      if (!tab) { sendResponse(id, null, lostPin || "no target tab found"); return; }
       chrome.scripting.executeScript(
         {
           target: { tabId: tab.id },
@@ -456,8 +465,8 @@ function handleCommand(msg) {
     });
 
   } else if (action === "fill") {
-    withTargetTab((tab) => {
-      if (!tab) { sendResponse(id, null, "no target tab found"); return; }
+    withTargetTab((tab, lostPin) => {
+      if (!tab) { sendResponse(id, null, lostPin || "no target tab found"); return; }
       chrome.scripting.executeScript(
         {
           target: { tabId: tab.id },
@@ -479,8 +488,8 @@ function handleCommand(msg) {
     });
 
   } else if (action === "scroll") {
-    withTargetTab((tab) => {
-      if (!tab) { sendResponse(id, null, "no target tab found"); return; }
+    withTargetTab((tab, lostPin) => {
+      if (!tab) { sendResponse(id, null, lostPin || "no target tab found"); return; }
       chrome.scripting.executeScript(
         {
           target: { tabId: tab.id },
@@ -513,8 +522,8 @@ function handleCommand(msg) {
     });
 
   } else if (action === "press_key") {
-    withTargetTab((tab) => {
-      if (!tab) { sendResponse(id, null, "no target tab found"); return; }
+    withTargetTab((tab, lostPin) => {
+      if (!tab) { sendResponse(id, null, lostPin || "no target tab found"); return; }
       chrome.scripting.executeScript(
         {
           target: { tabId: tab.id },
