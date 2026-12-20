@@ -1,4 +1,6 @@
 const WS_URL = "ws://localhost:7865";
+// Must equal BUILD in server/server.py; ping compares them to catch a stale extension.
+const BUILD = "2026-12-20.2";
 let ws = null;
 
 function connect() {
@@ -623,7 +625,11 @@ function handleCommand(msg) {
 
   try {
     if (action === "ping") {
-      sendResponse(id, "pong from Opera GX");
+      chrome.windows.getAll({}, G((wins) => {
+        sendResponse(id, "pong from Opera GX, build " + BUILD + ", " + wins.length + " window(s), " +
+          (pinnedTabId === null ? "nothing pinned" : "pinned tab " + pinnedTabId) +
+          ", " + ownTabs.size + " tab(s) opened by Claude still open.");
+      }));
 
     } else if (action === "new_tab" || action === "new_window" || action === "pin_new_tab" || action === "pin_new_window") {
       // pin_new_* = the names before 2026-12-20, still accepted from old server.py copies.

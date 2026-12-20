@@ -107,10 +107,75 @@ async def run(action, params=None, timeout=10):
 mcp = FastMCP("opera-mcp")
 
 
+# Bump BUILD here AND in extension/background.js on every change that needs both
+# sides. ping compares them, so a stale extension is named instead of guessed.
+BUILD = "2026-12-20.2"
+STARTED = time.time()
+SERVER_FILE = __file__
+
+
+def port_open(port):
+    import socket
+    s = socket.socket()
+    s.settimeout(0.5)
+    try:
+        return s.connect_ex(("127.0.0.1", port)) == 0
+    finally:
+        s.close()
+
+
 @mcp.tool()
 async def ping() -> str:
-    """Pings the Opera GX extension and returns its response."""
-    return await run("ping")
+    """Checks every layer in order (this server, relay, Opera extension, build
+    match) and names the fix for the first broken one. Call it first, and
+    whenever a tool fails with a connection error."""
+    import os, re
+    lines = []
+    ok = True
+    # 1. This server process: is it running the code on disk?
+    if os.path.getmtime(SERVER_FILE) > STARTED + 1:
+        ok = False
+        lines.append("X server: server.py changed after this server started, so tool names/params here are old. "
+                     "FIX: restart Claude Code (a resumed chat may still show the old tool list: start a new chat).")
+    else:
+        lines.append(f"OK server: build {BUILD}, running since {time.strftime('%H:%M', time.localtime(STARTED))}.")
+    # 2. Relay
+    if not state["relay"]:
+        ok = False
+        if port_open(7866):
+            lines.append("X relay: port 7866 is up but this server is not connected yet (it retries every 2 s). FIX: call ping again in 3 s.")
+        else:
+            lines.append("X relay: not running (nothing on port 7866). FIX: Start-ScheduledTask -TaskName opera-mcp-relay "
+                         "(it also re-fires every 5 min). Do not start relay.py by hand.")
+        lines.append("- extension: not checked (needs the relay).")
+        return "PING: BROKEN\n" + "\n".join(lines)
+    lines.append("OK relay: connected on 7866.")
+    # 3. Extension
+    try:
+        res = await send_command("ping", {}, timeout=5)
+    except asyncio.TimeoutError:
+        res = {"error": "no reply in 5 s"}
+    except Exception as e:
+        res = {"error": str(e) or type(e).__name__}
+    if "error" in res:
+        ok = False
+        err = res["error"]
+        if "no extension" in err:
+            lines.append("X extension: Opera is not connected to the relay. FIX: open Opera GX; the extension reconnects "
+                         "within ~30 s. Still down after a minute: opera://extensions -> the reload icon on Opera MCP Bridge.")
+        else:
+            lines.append(f"X extension: {err}. FIX: opera://extensions -> the reload icon on Opera MCP Bridge (not its DevTools).")
+        return "PING: BROKEN\n" + "\n".join(lines)
+    reply = str(res.get("data", ""))
+    m = re.search(r"build ([0-9][\w.-]*[0-9])", reply)
+    ext_build = m.group(1) if m else None
+    if ext_build != BUILD:
+        ok = False
+        lines.append(f"X build: extension is {ext_build or 'older than build stamps'}, server is {BUILD}. "
+                     "FIX: opera://extensions -> the reload icon on Opera MCP Bridge (a reload clears the pin).")
+    else:
+        lines.append(f"OK extension: {reply}")
+    return ("PING: ALL OK\n" if ok else "PING: BROKEN\n") + "\n".join(lines)
 
 
 @mcp.tool()
