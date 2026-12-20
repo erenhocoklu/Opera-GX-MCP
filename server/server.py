@@ -109,7 +109,7 @@ mcp = FastMCP("opera-mcp")
 
 # Bump BUILD here AND in extension/background.js on every change that needs both
 # sides. ping compares them, so a stale extension is named instead of guessed.
-BUILD = "2026-12-20.2"
+BUILD = "2026-12-20.3"
 STARTED = time.time()
 SERVER_FILE = __file__
 
@@ -125,10 +125,26 @@ def port_open(port):
 
 
 @mcp.tool()
-async def ping() -> str:
-    """Checks every layer in order (this server, relay, Opera extension, build
-    match) and names the fix for the first broken one. Call it first, and
-    whenever a tool fails with a connection error."""
+async def ping(check: str = "all") -> str:
+    """Answers questions before you act; every answer is "Q: ... / A: YES|NO ..."
+    with the fix. check:
+    - "all" (default): is everything up? server, relay, extension, build match.
+      Call it first, and whenever a tool fails with a connection error.
+    - "target": which tab will my next action hit, is it loaded, can scripts run
+      there, is it asleep, is Eren looking at it?
+    - "page": is the page ready, is it an error/login/CAPTCHA page, is a dialog
+      open, does it scroll (page or inner boxes), unreachable iframes, focus?
+    - "eren": is Opera in front, which tab is Eren on, would my action happen
+      in front of him?
+    - "cleanup": which tabs/windows I opened are still open, is something pinned?
+      Call it before you finish a task."""
+    health = await _health()
+    if check in ("", "all") or not health.startswith("PING: ALL OK"):
+        return health if check in ("", "all") else health + f"\n(check={check} skipped until the above is fixed)"
+    return await run("ping", {"check": check})
+
+
+async def _health() -> str:
     import os, re
     lines = []
     ok = True

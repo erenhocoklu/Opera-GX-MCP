@@ -1,6 +1,6 @@
 const WS_URL = "ws://localhost:7865";
 // Must equal BUILD in server/server.py; ping compares them to catch a stale extension.
-const BUILD = "2026-12-20.2";
+const BUILD = "2026-12-20.3";
 let ws = null;
 
 function connect() {
@@ -314,6 +314,34 @@ function pageState() {
   };
 }
 
+// ping(check="page"): one pass over the page for the questions Claude asks before acting.
+function pageProbe() {
+  const vis = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el);
+    return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none"; };
+  const text = document.body ? document.body.innerText : "";
+  const se = document.scrollingElement || document.documentElement;
+  let boxes = 0;
+  for (const c of document.querySelectorAll("*")) {
+    if (c.clientHeight >= 50 && c.scrollHeight > c.clientHeight + 2 &&
+        /(auto|scroll|overlay)/.test(getComputedStyle(c).overflowY) && vis(c)) boxes++;
+  }
+  const dialogs = [...document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]')].filter(vis);
+  const dlgName = dialogs.length ? (dialogs[0].getAttribute("aria-label") || (dialogs[0].innerText || "").trim().split("\n")[0] || "").slice(0, 60) : "";
+  const frames = [...document.querySelectorAll("iframe")].filter(vis);
+  const crossFrames = frames.filter((f) => { try { return !f.contentDocument; } catch (e) { return true; } }).length;
+  const pw = [...document.querySelectorAll('input[type="password"]')].filter(vis).length;
+  const a = document.activeElement;
+  return {
+    ready: document.readyState, url: location.href, title: document.title, len: text.length,
+    hidden: document.visibilityState !== "visible",
+    pageScrolls: se.scrollHeight > innerHeight + 2, scrollTop: Math.round(se.scrollTop), pageHeight: se.scrollHeight, view: innerHeight,
+    boxes: boxes, dialogs: dialogs.length, dlgName: dlgName, frames: frames.length, crossFrames: crossFrames, pw: pw,
+    captcha: /captcha|are you a robot|verify you are human|unusual traffic/i.test(text.slice(0, 5000)) ||
+      !!document.querySelector('iframe[src*="captcha"], iframe[src*="challenges.cloudflare"]'),
+    focus: a && a !== document.body ? a.tagName.toLowerCase() + (a.id ? "#" + a.id : "") + (a.getAttribute("aria-label") ? ' "' + a.getAttribute("aria-label").slice(0, 40) + '"' : "") : "nothing (body)"
+  };
+}
+
 function pressKeyInPage(key) {
   const el = document.activeElement || document.body;
   const legacy = { Enter: 13, Tab: 9, Escape: 27, Backspace: 8, ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, " ": 32 };
@@ -624,7 +652,73 @@ function handleCommand(msg) {
   }));
 
   try {
-    if (action === "ping") {
+    if (action === "ping" && params.check && params.check !== "all") {
+      const QA = (q, a) => "Q: " + q + "\nA: " + a;
+      const check = params.check;
+      chrome.windows.getAll({ populate: true }, G((wins) => {
+        chrome.windows.getLastFocused({}, G((lf) => {
+          void chrome.runtime.lastError;
+          const front = wins.find((w) => w.focused) || null;
+          const lastWin = wins.find((w) => lf && w.id === lf.id) || null;
+          const erenTab = lastWin ? (lastWin.tabs || []).find((t) => t.active) : null;
+          const out = [];
+          if (check === "eren") {
+            out.push(QA("Is Opera in front right now?", front ? "YES." : "NO: Eren is in another app. Nothing Claude does in Opera is in front of him."));
+            out.push(QA("Which tab is Eren on?", erenTab ? tabTag(erenTab) + (front ? " (looking at it now)" : " (last viewed)") : "unknown (no Opera window)."));
+            const same = erenTab && pinnedTabId === erenTab.id;
+            out.push(QA("Would my next action happen in front of him?",
+              pinnedTabId === null ? (front ? "YES: nothing is pinned, so tools act on the tab he is looking at. Use new_tab first." : "NOT NOW, but nothing is pinned: tools act on his visible tab. Use new_tab first.")
+              : same && front ? "YES: the pinned tab is the one he is looking at." : "NO: the pinned tab (" + pinnedTabId + ") is not in front of him."));
+            sendResponse(id, out.join("\n")); return;
+          }
+          if (check === "cleanup") {
+            const all = wins.flatMap((w) => w.tabs || []);
+            const mine = all.filter((t) => ownTabs.has(t.id));
+            const myWins = wins.filter((w) => ownWindows.has(w.id));
+            out.push(QA("Which tabs I opened are still open?", mine.length ? "YES, " + mine.length + ": " + mine.map((t) => tabTag(t)).join("; ") + ". FIX: close_tab(tab_id) each, unless Eren wants them." : "NONE. Clean."));
+            out.push(QA("Which windows I opened are still open?", myWins.length ? myWins.map((w) => "window " + w.id + " (" + (w.tabs || []).length + " tab(s))").join(", ") + ". FIX: close_window(window_id)." : "NONE."));
+            out.push(QA("Is something still pinned?", pinnedTabId === null ? "NO." : "YES: tab " + pinnedTabId + ". FIX: close_tab if you opened it, otherwise unpin."));
+            sendResponse(id, out.join("\n")); return;
+          }
+          if (check !== "target" && check !== "page") {
+            sendResponse(id, null, 'ping: unknown check "' + check + '". Use all, target, page, eren or cleanup.'); return;
+          }
+          withTargetTab(G((tab, lost) => {
+            if (!tab) {
+              sendResponse(id, QA("Which tab will my next action hit?", "NONE: " + (lost || "no target tab") + ".")); return;
+            }
+            const restricted = /^(opera|chrome|edge|about|chrome-extension|devtools|view-source):/.test(tab.url || "") ||
+              /chromewebstore\.google\.com|addons\.opera\.com/.test(tab.url || "");
+            exec(tab.id, pageProbe, [], G((p, err) => {
+              if (!p) err = restricted ? "a browser-internal page (about:, opera://) or an extension store page, where extensions are blocked"
+                : /error page/i.test(err || "") ? "the browser shows its ERROR PAGE (the site did not load)" : err;
+              if (check === "target") {
+                out.push(QA("Which tab will my next action hit?", tabTag(tab) + (pinnedTabId === null ? " - NOT pinned: this is Eren's visible tab." : " - pinned.")));
+                out.push(QA("Has it finished loading?", tab.status === "complete" ? "YES." : "NO: still loading. Wait, then ask again."));
+                out.push(QA("Can my scripts run there?", p ? "YES." : "NO: " + (err || "unknown") + ". Only navigate, screenshot and tab tools work."));
+                out.push(QA("Is it asleep or minimized?", tab.discarded ? "ASLEEP: the next command reloads it." :
+                  (wins.find((w) => w.id === tab.windowId) || {}).state === "minimized" ? "MINIMIZED window: screenshot may come back blank." : "NO."));
+                out.push(QA("Is Eren looking at it?", tab.active && front && front.id === tab.windowId ? "YES: actions happen in front of him." : "NO."));
+                sendResponse(id, out.join("\n")); return;
+              }
+              if (!p) { sendResponse(id, tabTag(tab) + "\n" + QA("Can I read this page?", "NO: " + err + ". Use screenshot to see it.")); return; }
+              out.push(tabTag(tab));
+              out.push(QA("Is the page ready?", p.ready === "complete" ? "YES (" + p.len + " chars of text)." : "NOT YET: " + p.ready + ". Wait, then ask again."));
+              out.push(QA("Is it an error, login or CAPTCHA page?", p.captcha ? "CAPTCHA/bot check: STOP and tell Eren. Never solve it." :
+                p.pw ? "LOGIN: " + p.pw + " password field(s). Eren signs in himself." :
+                /^chrome-error:/.test(p.url) ? "ERROR PAGE." : "NO."));
+              out.push(QA("Is a dialog or popup open?", p.dialogs ? "YES: " + p.dialogs + (p.dlgName ? ' ("' + p.dlgName + '")' : "") + ". It may block clicks behind it." : "NO."));
+              out.push(QA("Does it scroll?", (p.pageScrolls ? "PAGE scrolls (at " + p.scrollTop + " of " + (p.pageHeight - p.view) + "px)" : "page itself does NOT scroll") +
+                (p.boxes ? "; " + p.boxes + " inner scroll box(es): scroll picks the biggest, or pass selector." : "; no inner scroll boxes.")));
+              out.push(QA("Are there iframes my tools cannot reach?", p.crossFrames ? "YES: " + p.crossFrames + " cross-origin iframe(s); click/fill/get_page_text cannot see inside." : "NO" + (p.frames ? " (" + p.frames + " same-origin)." : ".")));
+              out.push(QA("Where is the keyboard focus?", p.focus + "."));
+              sendResponse(id, out.join("\n"));
+            }));
+          }));
+        }));
+      }));
+
+    } else if (action === "ping") {
       chrome.windows.getAll({}, G((wins) => {
         sendResponse(id, "pong from Opera GX, build " + BUILD + ", " + wins.length + " window(s), " +
           (pinnedTabId === null ? "nothing pinned" : "pinned tab " + pinnedTabId) +
