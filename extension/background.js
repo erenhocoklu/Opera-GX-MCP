@@ -2,7 +2,7 @@ const WS_URL = "ws://localhost:7865";
 let ws = null;
 
 function connect() {
-  if (ws && ws.readyState <=1 )return; 
+  if (ws && ws.readyState <=1 )return;
   ws = new WebSocket(WS_URL);
 
   ws.onopen = () => {
@@ -13,7 +13,7 @@ function connect() {
     const msg = JSON.parse(event.data);
     if (msg.type === "heartbeat") return;   // keepalive from relay, ignore
     console.log("[opera-mcp] received:", msg);
-    pinReady.then(() => handleCommand(msg));   // after a worker restart, load the saved pin first
+    stateReady.then(() => handleCommand(msg));   // after a worker restart, load the saved pin + own tabs first
   };
 
   ws.onclose = () => {
@@ -27,6 +27,11 @@ function connect() {
     ws.close();
   };
 }
+
+// ---------------------------------------------------------------------------
+// Page functions. executeScript ships ONLY a function's body into the page, so
+// each of these must be self-contained: no helpers from this file exist there.
+// ---------------------------------------------------------------------------
 
 function clickByName(target) {
   const wanted = target.trim().toLowerCase();
@@ -48,8 +53,6 @@ function clickByName(target) {
     return out;
   }
 
-  // Selectors live INSIDE clickByName: executeScript ships only this function's
-  // body to the page, so a top-level const in background.js would not exist there.
   const SEMANTIC = 'a, button, [role="button"], input[type="button"], input[type="submit"], input[type="reset"]';
   // Not semantic, but built to be clicked: ARIA widgets (Teams tabs, menus, lists).
   const ARIA = '[role="tab"], [role="menuitem"], [role="option"], [role="link"], [role="checkbox"]';
@@ -76,10 +79,9 @@ function clickByName(target) {
   // Innermost wins: "<=" lets a later (deeper) element beat an equal-size ancestor.
   const smallest = (list) => list.reduce((best, el) => (!best || area(el) <= area(best) ? el : best), null);
 
-  // Every exact tier runs before today's substring step (tier 4), so an exact
+  // Every exact tier runs before the substring step (tier 4), so an exact
   // "Past due" tab beats a "You have past due assignments" banner.
-  // The new tiers (2, 3, 5) only ever match exact text.
-  let tier = 1; // semantic, exact (today)
+  let tier = 1; // semantic, exact
   let match = els.find((el) => accName(el).toLowerCase() === wanted);
 
   if (!match) {
@@ -105,7 +107,7 @@ function clickByName(target) {
   }
 
   if (!match) {
-    tier = 4; // semantic, substring (today)
+    tier = 4; // semantic, substring
     match = els.find((el) => accName(el).toLowerCase().includes(wanted));
   }
 
@@ -114,7 +116,10 @@ function clickByName(target) {
     match = smallest(textHits);
   }
 
-  if (!match) return { clicked: false, reason: 'no clickable element matching "' + target + '"' };
+  if (!match) {
+    return { clicked: false, reason: 'no visible element matching "' + target + '" (searched links/buttons, ' +
+      'ARIA widgets and visible text; exact name first, then substring). Nothing was clicked.' };
+  }
 
   // Describe the hit BEFORE clicking: the click may re-render or remove it.
   const desc = (el) => {
@@ -122,12 +127,11 @@ function clickByName(target) {
     return el.tagName.toLowerCase() + (role ? " role=" + role : "") +
       ' "' + accName(el).replace(/\s+/g, " ").slice(0, 80) + '"';
   };
-  let hit = desc(match) + " (tier " + tier + ")";
+  const out = { clicked: true, hit: desc(match), tier: tier, onTop: null, focus: null };
 
   // Text tiers (3, 5) act like a real mouse: click whatever sits on top of the
   // text's center (cards often lay an invisible click layer over their content)
   // and give every event that position (some handlers drop clicks at 0,0).
-  // Tiers 1, 2 and 4 keep the original sequence below, untouched.
   if (tier === 3 || tier === 5) {
     let r = match.getBoundingClientRect();
     if (r.top < 0 || r.left < 0 || r.bottom > innerHeight || r.right > innerWidth) {
@@ -138,7 +142,9 @@ function clickByName(target) {
     const y = r.top + r.height / 2;
     const root = match.getRootNode();
     const topEl = (root.elementFromPoint && root.elementFromPoint(x, y)) || match;
-    if (topEl !== match) hit += " -> on top: " + desc(topEl);
+    // A child of the target on top is fine (the click bubbles up to it). Anything
+    // else gets the click instead of the target: report it, it is often a miss.
+    if (topEl !== match && !match.contains(topEl)) out.onTop = desc(topEl);
 
     const at = { bubbles: true, cancelable: true, composed: true, view: window,
       clientX: x, clientY: y, screenX: screenX + x, screenY: screenY + y, button: 0 };
@@ -147,7 +153,7 @@ function clickByName(target) {
     // Doing the same lets press_key("Enter") reach cards that open from the keyboard.
     const focusTo = topEl.closest('a[href], button, input, select, textarea, [tabindex], [contenteditable="true"]') || topEl;
     focusTo.focus();
-    if (focusTo !== topEl) hit += " -> focus: " + desc(focusTo);
+    if (focusTo !== topEl) out.focus = desc(focusTo);
     try {
       topEl.dispatchEvent(new PointerEvent("pointerdown", { ...ptr, buttons: 1 }));
       topEl.dispatchEvent(new MouseEvent("mousedown", { ...at, buttons: 1, detail: 1 }));
@@ -156,12 +162,11 @@ function clickByName(target) {
     } catch (e) { /* PointerEvent unsupported - the click below still fires */ }
     // Dispatched, not .click(): .click() always reports position 0,0.
     topEl.dispatchEvent(new MouseEvent("click", { ...at, detail: 1 }));
-    return { clicked: true, name: hit };
+    return out;
   }
 
   // Fire a real pointer + mouse sequence, not just element.click(). Many modern
-  // UIs (LinkedIn's composer, custom menus) open on pointerdown/mousedown and
-  // ignore a bare scripted click. End with a native click() for default actions.
+  // UIs open on pointerdown/mousedown and ignore a bare scripted click.
   match.focus();
   const evOpts = { bubbles: true, cancelable: true, view: window };
   const ptrOpts = { bubbles: true, cancelable: true, view: window, pointerId: 1, isPrimary: true };
@@ -172,15 +177,14 @@ function clickByName(target) {
     match.dispatchEvent(new MouseEvent("mouseup", evOpts));
   } catch (e) { /* PointerEvent unsupported - the native click below still fires */ }
   match.click();
-  return { clicked: true, name: hit };
+  return out;
 }
 
-function fillByName(target, value) {
+// Async: after setting the value it waits 0.3 s and reads the field back, so a
+// page that rejects or rewrites the value (React reset, input mask) is caught.
+async function fillByName(target, value) {
   const wanted = target.trim().toLowerCase();
 
-  // Recursively collect matches across the light DOM AND every OPEN shadow root
-  // (web components hide inputs inside shadow roots; document.querySelectorAll
-  // misses them). Closed shadow roots expose no .shadowRoot and can't be pierced.
   function deepQueryAll(selector, root) {
     const out = [];
     const visit = (node) => {
@@ -195,9 +199,7 @@ function fillByName(target, value) {
   }
 
   // Text-like inputs, textareas, AND rich-text editors (contenteditable /
-  // role=textbox - how LinkedIn and Reddit build their post bodies). A bare
-  // <input> with no type attribute defaults to "text", so treat a missing type
-  // as fillable.
+  // role=textbox). A bare <input> with no type attribute defaults to "text".
   const TEXT_TYPES = ["text", "email", "search", "password", "tel", "url", "number"];
   const inputs = deepQueryAll("input, textarea", document).filter((el) => {
     if (el.tagName === "TEXTAREA") return true;
@@ -207,14 +209,10 @@ function fillByName(target, value) {
   const editables = deepQueryAll('[contenteditable="true"], [contenteditable=""], [role="textbox"]', document);
   const candidates = inputs.concat(editables);
 
-  // Accessible name for a form field. Inputs have no innerText, so resolve the
-  // label through the standard priority chain, first non-empty wins:
+  // Accessible name for a form field, first non-empty wins:
   //   1. <label for="id">   2. wrapping <label>   3. aria-label
-  //   4. aria-labelledby    5. placeholder        6. name attribute
+  //   4. aria-labelledby    5. placeholders       6. name attribute
   const accName = (el) => {
-    // Resolve label lookups within the element's OWN tree (document or its
-    // shadow root) via getRootNode, so a shadow-DOM input finds its own label
-    // and does not collide with a same-id element in the main document.
     const root = el.getRootNode();
     const q = (sel) => (root.querySelector ? root.querySelector(sel) : null);
     if (el.id) {
@@ -240,8 +238,7 @@ function fillByName(target, value) {
     if (dph && dph.trim()) return dph.trim();
     const nm = el.getAttribute("name");
     if (nm && nm.trim()) return nm.trim();
-    // Last resort for rich editors (ProseMirror / Lexical, e.g. ChatGPT): the
-    // placeholder text often sits on a CHILD node, not the editable element.
+    // Rich editors (ProseMirror / Lexical): the placeholder often sits on a CHILD node.
     const childPh = el.querySelector && el.querySelector("[data-placeholder], [aria-placeholder]");
     if (childPh) {
       const t = (childPh.getAttribute("data-placeholder") || childPh.getAttribute("aria-placeholder") || "").trim();
@@ -257,42 +254,175 @@ function fillByName(target, value) {
 
   const els = candidates.filter(visible);
 
-  // Same match policy as clickByName: exact name first, then substring.
+  let how = "exact name";
   let match = els.find((el) => accName(el).toLowerCase() === wanted);
-  if (!match) match = els.find((el) => accName(el).toLowerCase().includes(wanted));
+  if (!match) { how = "name contains it"; match = els.find((el) => accName(el).toLowerCase().includes(wanted)); }
 
-  if (!match) return { filled: false, reason: 'no fillable field matching "' + target + '"' };
+  if (!match) {
+    return { filled: false, reason: 'no visible text field matching "' + target + '" (checked ' + els.length +
+      ' visible inputs, textareas and rich-text editors). Nothing was filled.' };
+  }
 
   const isEditable = match.isContentEditable || match.getAttribute("role") === "textbox";
+  const isPassword = (match.getAttribute("type") || "").toLowerCase() === "password";
+  const kind = isEditable ? "rich-text editor" : match.tagName === "TEXTAREA" ? "textarea"
+    : "input type=" + (match.getAttribute("type") || "text").toLowerCase();
+  const name = accName(match);
 
   if (isEditable) {
-    // Rich-text editor (Draft.js / Lexical / ProseMirror - LinkedIn, Reddit).
-    // Setting textContent alone is ignored by these editors; execCommand
-    // "insertText" inserts as if typed and fires the beforeinput/input events
-    // they actually listen for. textContent is only a last-resort fallback.
+    // Rich-text editor (Draft.js / Lexical / ProseMirror). execCommand "insertText"
+    // inserts as if typed and fires the beforeinput/input events they listen for.
     match.focus();
     let ok = false;
     try { ok = document.execCommand("insertText", false, value); } catch (e) { ok = false; }
     if (!ok) match.textContent = value;
     match.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value }));
-    return { filled: true, name: accName(match) };
+  } else {
+    // React-safe value set: call the NATIVE prototype setter (bypassing React's
+    // per-instance override), then fire bubbling input + change.
+    const proto = match.tagName === "TEXTAREA"
+      ? window.HTMLTextAreaElement.prototype
+      : window.HTMLInputElement.prototype;
+    const nativeSetter = Object.getOwnPropertyDescriptor(proto, "value").set;
+    match.focus();
+    nativeSetter.call(match, value);
+    match.dispatchEvent(new Event("input", { bubbles: true }));
+    match.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
-  // React-safe value set for <input>/<textarea>. el.value = x is ignored/wiped
-  // by React's controlled inputs. Call the NATIVE prototype setter (bypassing
-  // React's per-instance override), then fire bubbling input + change.
-  const proto = match.tagName === "TEXTAREA"
-    ? window.HTMLTextAreaElement.prototype
-    : window.HTMLInputElement.prototype;
-  const nativeSetter = Object.getOwnPropertyDescriptor(proto, "value").set;
-
-  match.focus();
-  nativeSetter.call(match, value);
-  match.dispatchEvent(new Event("input", { bubbles: true }));
-  match.dispatchEvent(new Event("change", { bubbles: true }));
-
-  return { filled: true, name: accName(match) };
+  await new Promise((r) => setTimeout(r, 300));
+  const squash = (s) => String(s).replace(/\s+/g, " ").trim();
+  const now = isEditable ? match.innerText : match.value;
+  const confirmed = isEditable ? squash(now).includes(squash(value)) : now === value;
+  return { filled: true, name: name, how: how, kind: kind, confirmed: confirmed,
+    password: isPassword, now: isPassword ? null : squash(now).slice(0, 120),
+    stillInPage: match.isConnected };
 }
+
+// What the page looks like right now, for before/after comparison.
+function pageState() {
+  const text = document.body ? document.body.innerText : "";
+  let h = 5381;
+  for (let i = 0; i < text.length; i++) h = ((h << 5) + h + text.charCodeAt(i)) | 0;
+  const a = document.activeElement;
+  return {
+    url: location.href, title: document.title, len: text.length, hash: h,
+    hidden: document.visibilityState !== "visible",
+    focus: a && a !== document.body ? a.tagName.toLowerCase() + (a.id ? "#" + a.id : "") : "body"
+  };
+}
+
+function pressKeyInPage(key) {
+  const el = document.activeElement || document.body;
+  const legacy = { Enter: 13, Tab: 9, Escape: 27, Backspace: 8, ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, " ": 32 };
+  const kc = legacy[key] || (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
+  const opts = { key: key, code: key === " " ? "Space" : key, keyCode: kc, which: kc, bubbles: true, cancelable: true, composed: true };
+  const down = el.dispatchEvent(new KeyboardEvent("keydown", opts));
+  el.dispatchEvent(new KeyboardEvent("keypress", opts));
+  el.dispatchEvent(new KeyboardEvent("keyup", opts));
+  return { key: key, on: el.tagName.toLowerCase() + (el.id ? "#" + el.id : ""), handled: !down };
+}
+
+// Scrolls the window, or the inner scroll box the content actually lives in
+// (Discord, Gmail, Slack: the window never moves there). Reports what it picked
+// and why, before/after positions, and what loaded during the optional wait.
+async function scrollInPage(direction, amount, selector, waitMs) {
+  const canScroll = (el) => el.scrollHeight > el.clientHeight + 2 &&
+    /(auto|scroll|overlay)/.test(getComputedStyle(el).overflowY);
+  const name = (el) => {
+    const cls = typeof el.className === "string" && el.className.trim() ? "." + el.className.trim().split(/\s+/)[0] : "";
+    const r = el.getBoundingClientRect();
+    return el.tagName.toLowerCase() + (el.id ? "#" + el.id : "") + cls + " (" + Math.round(r.width) + "x" + Math.round(r.height) + ")";
+  };
+  const se = document.scrollingElement || document.documentElement;
+  const notes = [];
+  let el = null, how;
+
+  if (selector) {
+    let m;
+    try { m = document.querySelector(selector); }
+    catch (e) { return { error: 'invalid CSS selector "' + selector + '": ' + e.message + '. Nothing moved.' }; }
+    if (!m) return { error: 'no element matches selector "' + selector + '". Nothing moved.' };
+    el = m;
+    while (el && !canScroll(el)) el = el.parentElement;
+    if (!el) {
+      return { error: 'selector "' + selector + '" matched ' + name(m) + ', but neither it nor any parent can scroll ' +
+        '(its content fits, or overflow is hidden). Nothing moved.' };
+    }
+    how = el === m ? 'chosen by selector "' + selector + '"' : 'nearest scrollable parent of the selector "' + selector + '" match ' + name(m);
+  } else {
+    // Every visible inner scroll box, biggest (centre counts double) first.
+    const W = window.innerWidth, H = window.innerHeight;
+    const all = document.querySelectorAll("*");
+    const boxes = [];
+    for (const c of all) {
+      if (c.clientHeight < 50 || c.scrollHeight <= c.clientHeight + 2 || !canScroll(c)) continue;
+      const r = c.getBoundingClientRect();
+      const w = Math.max(0, Math.min(r.right, W) - Math.max(r.left, 0));
+      const h = Math.max(0, Math.min(r.bottom, H) - Math.max(r.top, 0));
+      const centre = r.left <= W / 2 && r.right >= W / 2 && r.top <= H / 2 && r.bottom >= H / 2;
+      const score = w * h * (centre ? 2 : 1);
+      if (score > 0) boxes.push({ el: c, score: score, centre: centre });
+    }
+    boxes.sort((a, b) => b.score - a.score);
+   if (se.scrollHeight > window.innerHeight + 2) {
+    how = "the page itself scrolls (content " + se.scrollHeight + "px, window " + window.innerHeight + "px)";
+    if (boxes.length) {
+      notes.push("this page also has " + boxes.length + " inner scroll box(es): " + boxes.slice(0, 3).map((b) => name(b.el)).join(", ") +
+        " - pass selector to scroll one of those instead of the page");
+    }
+   } else {
+    if (!boxes.length) {
+      return { error: "no scrollable container found: the page itself does not scroll (content " + se.scrollHeight +
+        "px = window " + H + "px) and none of the " + all.length + " elements is a visible scroll box with hidden content. Nothing moved." };
+    }
+    boxes.sort((a, b) => b.score - a.score);
+    el = boxes[0].el;
+    how = "auto-picked because the page itself does not scroll: the largest visible scroll box" + (boxes[0].centre ? " at the screen centre" : "");
+    if (!boxes[0].centre) {
+      // Live Discord 2026-12-20: called while the channel was still loading, this
+      // picked the 72px server bar. Say so loudly instead of reporting it quietly.
+      notes.push("CHECK: this box is NOT at the screen centre, so it is probably a sidebar, not the main content. " +
+        "The main list may still be loading: wait a few seconds and call scroll again, or pass selector");
+    }
+    if (boxes.length > 1) {
+      notes.push("other scroll boxes on the page: " + boxes.slice(1, 4).map((b) => name(b.el)).join(", ") +
+        " - pass selector to scroll one of those instead");
+    }
+   }
+  }
+
+  // Mark the box, so the follow-up read after the wait finds the same element.
+  document.querySelectorAll("[data-opera-mcp-scroll]").forEach((m) => m.removeAttribute("data-opera-mcp-scroll"));
+  if (el) el.setAttribute("data-opera-mcp-scroll", "");
+  const box = el || se;
+  const view = el ? el.clientHeight : window.innerHeight;
+  const height0 = box.scrollHeight;
+  const step = amount > 0 ? amount : Math.round(view * 0.9);
+  const before = Math.round(box.scrollTop);
+  const top = direction === "top" ? 0 : direction === "bottom" ? height0
+    : before + (direction === "up" ? -step : step);
+  // "instant": pages with CSS scroll-behavior: smooth would otherwise still be at
+  // the old position when we read it back.
+  if (el) el.scrollTo({ top: top, behavior: "instant" });
+  else window.scrollTo({ top: top, behavior: "instant" });
+  return {
+    target: el ? name(el) : "window", how: how, notes: notes, step: step,
+    before: before, after: Math.round(box.scrollTop),
+    height0: height0, view: view, hidden: document.visibilityState !== "visible"
+  };
+}
+
+// Second half of scroll: reads the marked box again after the wait.
+function readScrollBox() {
+  const el = document.querySelector("[data-opera-mcp-scroll]");
+  const box = el || document.scrollingElement || document.documentElement;
+  return { top: Math.round(box.scrollTop), height: box.scrollHeight };
+}
+
+// ---------------------------------------------------------------------------
+// Worker-side helpers
+// ---------------------------------------------------------------------------
 
 // M9 pinned target. When set, tools act on THIS tab instead of the focused one,
 // so Claude can drive a background tab / separate window while you keep working.
@@ -312,11 +442,21 @@ function setPin(tabId, windowId) {
   else chrome.storage.session.set({ pin: { tabId: tabId, windowId: windowId } });
 }
 
+// Tabs and windows Claude opened itself (new_tab / new_window). Closing anything
+// else needs eren_confirmed=true. Kept in storage.session, like the pin.
+let ownTabs = new Set();
+let ownWindows = new Set();
+const ownReady = chrome.storage.session.get("own").then((d) => {
+  if (d.own) { ownTabs = new Set(d.own.tabs); ownWindows = new Set(d.own.windows); }
+}).catch(() => {});
+const stateReady = Promise.all([pinReady, ownReady]);
+function saveOwn() { chrome.storage.session.set({ own: { tabs: [...ownTabs], windows: [...ownWindows] } }); }
+chrome.tabs.onRemoved.addListener((tid) => { if (ownTabs.delete(tid)) saveOwn(); });
+chrome.windows.onRemoved.addListener((wid) => { if (ownWindows.delete(wid)) saveOwn(); });
+
 // Resolves the tab tools should act on: the pinned tab if one is set, otherwise
-// the focused window's active tab. If the pinned tab is gone (closed, or Opera
-// gave it a new id) it does NOT fall back: the active tab is whatever Eren is
-// working in. Tools get an error instead, until pin_new_tab / pin_new_window /
-// unpin / close_tab replaces or clears the dead pin.
+// the focused window's active tab. If the pinned tab is gone it does NOT fall
+// back: tools get an error until new_tab / new_window / pin_tab / unpin / close_tab.
 function withTargetTab(cb) {
   if (pinnedTabId === null) {
     chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => cb(tabs[0] || null));
@@ -325,26 +465,93 @@ function withTargetTab(cb) {
   chrome.tabs.get(pinnedTabId, (tab) => {
     if (chrome.runtime.lastError || !tab) {
       cb(null, "pinned tab " + pinnedTabId + " is gone - refusing to act on the active tab instead. " +
-        "Call pin_new_tab to open a new one, or unpin to act on the focused tab.");
+        "Call new_tab to open a new one, pin_tab to pick another, or unpin to act on the focused tab.");
     } else {
       cb(tab);
     }
   });
 }
 
+function errMsg(e) { return (e && e.message) || String(e); }
+
+function shortUrl(u) {
+  try { const p = new URL(u); u = (p.protocol.startsWith("http") ? "" : p.protocol) + p.host + p.pathname + p.search; } catch (e) {}
+  return u.length > 90 ? u.slice(0, 90) + "..." : u;
+}
+
+// Every reply starts with this, so the caller always sees WHICH tab was used.
+function tabTag(tab) {
+  const title = (tab.title || "").replace(/\s+/g, " ").slice(0, 60);
+  return "[tab " + tab.id + (pinnedTabId === tab.id ? " pinned" : tab.active ? " ACTIVE (not pinned)" : " not pinned") +
+    ' "' + title + '" ' + shortUrl(tab.url || tab.pendingUrl || "") + "]";
+}
+
+// Re-reads the tab, so the tag shows where it is NOW (after a click or navigate).
+function freshTag(tabId, cb) {
+  chrome.tabs.get(tabId, (t) => {
+    if (chrome.runtime.lastError || !t) cb("[tab " + tabId + " - closed]");
+    else cb(tabTag(t));
+  });
+}
+
+function reply(id, tabId, text) { freshTag(tabId, (tag) => sendResponse(id, tag + "\n" + text)); }
+function fail(id, tabId, text) {
+  if (tabId === null || tabId === undefined) sendResponse(id, null, text);
+  else freshTag(tabId, (tag) => sendResponse(id, null, tag + " " + text));
+}
+
+// Runs a page function in a tab. cb(result, error): error is a readable reason.
+function exec(tabId, func, args, cb) {
+  chrome.scripting.executeScript({ target: { tabId: tabId }, func: func, args: args || [] }, (results) => {
+    if (chrome.runtime.lastError) cb(null, "the page cannot be scripted (" + chrome.runtime.lastError.message + ")");
+    else if (!results || !results[0]) cb(null, "the page returned nothing");
+    else cb(results[0].result, null);
+  });
+}
+
+// Calls done("complete" | "timeout") once the tab finishes loading.
+// Returns cancel(), which stops waiting without calling done.
+function waitForLoad(tabId, ms, done, checkNow) {
+  let finished = false;
+  const stop = () => { finished = true; chrome.tabs.onUpdated.removeListener(listener); clearTimeout(timer); };
+  const finish = (status) => { if (finished) return; stop(); done(status); };
+  const listener = (tid, info) => { if (tid === tabId && info.status === "complete") finish("complete"); };
+  chrome.tabs.onUpdated.addListener(listener);
+  const timer = setTimeout(() => finish("timeout"), ms);
+  // For a freshly created tab the "complete" event can fire before we listen.
+  if (checkNow) {
+    chrome.tabs.get(tabId, (t) => {
+      if (!chrome.runtime.lastError && t && t.status === "complete" && !t.pendingUrl) finish("complete");
+    });
+  }
+  return stop;
+}
+
 // Makes a hidden tab draw one frame, so callbacks waiting for the next frame
-// (requestAnimationFrame, React commits) run and the DOM catches up. Same trick
-// as the screenshot tool (debugger capture forces a frame), but only 1x1 pixel.
+// (requestAnimationFrame, React commits) run and the DOM catches up.
 // Always calls done(), even if the debugger can't attach.
-function flushFrame(tabId, done) {
+function flushFrame(tabId, cb) {
   const dbg = { tabId: tabId };
+  // Some browsers never draw a hidden tab, so the capture below can hang forever.
+  // Give up after 2.5 s: detach and carry on instead of leaving the tool hanging.
+  let called = false;
+  const done = () => { if (called) return; called = true; clearTimeout(guard); cb(); };
+  const guard = setTimeout(() => {
+    chrome.debugger.sendCommand(dbg, "Emulation.clearDeviceMetricsOverride", {}, () => {
+      void chrome.runtime.lastError;
+      chrome.debugger.detach(dbg, () => { void chrome.runtime.lastError; done(); });
+    });
+  }, 2500);
   chrome.debugger.attach(dbg, "1.3", () => {
     if (chrome.runtime.lastError) { done(); return; }
     chrome.debugger.sendCommand(dbg, "Emulation.setFocusEmulationEnabled", { enabled: true }, () => {
       void chrome.runtime.lastError;
       setTimeout(() => {
+        // No clip: a clipped capture resizes the viewport while it runs, and if it
+        // is cut off (guard above) the page is left 1x1 px. A tiny-quality full
+        // frame costs a few KB and never touches the page size.
         chrome.debugger.sendCommand(dbg, "Page.captureScreenshot",
-          { format: "jpeg", quality: 10, clip: { x: 0, y: 0, width: 1, height: 1, scale: 1 } }, () => {
+          { format: "jpeg", quality: 1 }, () => {
             void chrome.runtime.lastError;   // the image is thrown away, only the frame matters
             chrome.debugger.detach(dbg, () => { void chrome.runtime.lastError; setTimeout(done, 200); });
           });
@@ -353,227 +560,453 @@ function flushFrame(tabId, done) {
   });
 }
 
+// Calls cb(result) once: with fn's result, or with null after ms if fn hangs
+// (a page that is unloading can leave executeScript waiting).
+function withTimeout(fn, ms, cb) {
+  let called = false;
+  const once = (v) => { if (called) return; called = true; clearTimeout(t); cb(v); };
+  const t = setTimeout(() => once(null), ms);
+  fn(once);
+}
+
+// Reads pageState; on a hidden tab it forces a frame first so the DOM is current.
+function stateNow(tabId, cb) {
+  withTimeout((done) => exec(tabId, pageState, [], (s) => {
+    if (s && s.hidden) flushFrame(tabId, () => exec(tabId, pageState, [], (s2) => done(s2 || s)));
+    else done(s);
+  }), 4000, cb);
+}
+
+function describeChange(b, a, ignoreFocus) {
+  const out = [];
+  if (a.url !== b.url) out.push("URL " + shortUrl(b.url) + " -> " + shortUrl(a.url));
+  if (a.title !== b.title) out.push('title "' + b.title.slice(0, 60) + '" -> "' + a.title.slice(0, 60) + '"');
+  if (a.hash !== b.hash) out.push(a.len === b.len ? "page text changed (same length, " + a.len + " chars)" : "page text " + b.len + " -> " + a.len + " chars");
+  if (!ignoreFocus && a.focus !== b.focus) out.push("focus " + b.focus + " -> " + a.focus);
+  return out;
+}
+
+// Before/after report for click and press_key. tabNow = chrome.tabs.get result.
+// Click moves focus itself, so for clicks a focus change alone is not evidence.
+function changeReport(before, after, tabNow, wait, ignoreFocus) {
+  if (!before) return "No change check: the page could not be read before the action.";
+  if (!after) {
+    const u = tabNow && (tabNow.pendingUrl || tabNow.url);
+    return u && u !== before.url ? "CHANGED: the page is navigating to " + shortUrl(u) + " (still loading)."
+      : "Could not read the page after the action (it may be reloading). Check with get_page_text.";
+  }
+  const d = describeChange(before, after, ignoreFocus);
+  return d.length ? "CHANGED within " + wait + ": " + d.join("; ") + "."
+    : "NO CHANGE SEEN within " + wait + " (same URL, title and text" + (ignoreFocus ? "" : " and focus") +
+      "). The action may have done nothing, or the page reacts slowly. Check with get_page_text before assuming it worked.";
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
 function handleCommand(msg) {
-  const { id, action, params } = msg;
+  const { id, action } = msg;
+  const params = msg.params || {};
+  // Any throw, here or in a callback wrapped with G, becomes a named error instead
+  // of a silent hang (an empty "Error executing tool" used to mean exactly that).
+  let currentTab = null;
+  const G = (fn) => (...a) => {
+    try { fn(...a); }
+    catch (e) { fail(id, currentTab, action + " crashed inside the extension: " + errMsg(e)); }
+  };
+  const onTarget = (cb) => withTargetTab(G((tab, lostPin) => {
+    if (!tab) { sendResponse(id, null, action + ": " + (lostPin || "no target tab found")); return; }
+    currentTab = tab.id;
+    cb(tab);
+  }));
 
-  if (action === "ping") {
-    sendResponse(id, "pong from Opera GX");
+  try {
+    if (action === "ping") {
+      sendResponse(id, "pong from Opera GX");
 
-  } else if (action === "pin_new_tab") {
-    chrome.tabs.create({ url: (params && params.url) || "about:blank", active: false }, (tab) => {
-      setPin(tab.id, tab.windowId);
-      sendResponse(id, "pinned new background tab " + tab.id + " in current window");
-    });
-
-  } else if (action === "pin_new_window") {
-    chrome.windows.create({ url: (params && params.url) || "about:blank", focused: false }, (win) => {
-      const tab = win.tabs[0];
-      setPin(tab.id, win.id);
-      sendResponse(id, "pinned tab " + tab.id + " in new window " + win.id);
-    });
-
-  } else if (action === "unpin") {
-    setPin(null, null);
-    sendResponse(id, "unpinned - tools now act on the focused tab");
-
-  } else if (action === "close_tab") {
-    if (pinnedTabId === null) {
-      sendResponse(id, null, "no pinned tab to close");
-    } else {
-      const tabToClose = pinnedTabId;
-      chrome.tabs.remove(tabToClose, () => {
-        setPin(null, null);
-        if (chrome.runtime.lastError) {
-          sendResponse(id, null, chrome.runtime.lastError.message);
-        } else {
-          sendResponse(id, "closed tab " + tabToClose + " and cleared pin");
-        }
+    } else if (action === "new_tab" || action === "new_window" || action === "pin_new_tab" || action === "pin_new_window") {
+      // pin_new_* = the names before 2026-12-20, still accepted from old server.py copies.
+      const url = params.url || "about:blank";
+      const pinned = G((tab, what) => {
+        setPin(tab.id, tab.windowId);
+        ownTabs.add(tab.id);
+        saveOwn();
+        currentTab = tab.id;
+        waitForLoad(tab.id, 8000, G((status) => {
+          reply(id, tab.id, what + " and pinned it" + (status === "complete" ? ", page loaded." : ", but the page is STILL LOADING after 8 s."));
+        }), true);
       });
-    }
-
-  } else if (action === "navigate") {
-    withTargetTab((tab, lostPin) => {
-      if (tab) {
-        chrome.tabs.update(tab.id, { url: params.url }, () => {
-          sendResponse(id, "navigated to " + params.url);
-        });
+      if (action === "new_tab" || action === "pin_new_tab") {
+        chrome.tabs.create({ url: url, active: false }, G((tab) => {
+          if (chrome.runtime.lastError || !tab) { sendResponse(id, null, "new_tab: could not open a tab (" + errMsg(chrome.runtime.lastError) + ")"); return; }
+          pinned(tab, "Opened a background tab in your current window");
+        }));
       } else {
-        sendResponse(id, null, lostPin || "no target tab found");
+        chrome.windows.create({ url: url, focused: false }, G((win) => {
+          if (chrome.runtime.lastError || !win) { sendResponse(id, null, "new_window: could not open a window (" + errMsg(chrome.runtime.lastError) + ")"); return; }
+          ownWindows.add(win.id);
+          pinned(win.tabs[0], "Opened new window " + win.id);
+        }));
       }
-    });
 
-  } else if (action === "get_page_text") {
-    withTargetTab((tab, lostPin) => {
-      if (!tab) { sendResponse(id, null, lostPin || "no target tab found"); return; }
-      const read = (cb) => chrome.scripting.executeScript(
-        {
-          target: { tabId: tab.id },
-          func: () => ({ text: document.body.innerText, hidden: document.visibilityState !== "visible" })
-        },
-        (results) => cb(chrome.runtime.lastError || !results || !results[0] ? null : results[0].result)
-      );
-      read((first) => {
-        if (!first) { sendResponse(id, null, "could not read page text"); return; }
-        if (!first.hidden) { sendResponse(id, first.text); return; }
-        // Hidden tab (background, or Opera covered): apps that render on animation
-        // frames (Teams Assignments tabs) keep the old view in the DOM until a frame
-        // is drawn. Force one, then read again; if that fails, return the first read.
-        flushFrame(tab.id, () => read((second) => sendResponse(id, (second || first).text)));
-      });
-    });
+    } else if (action === "unpin") {
+      const was = pinnedTabId;
+      setPin(null, null);
+      chrome.tabs.query({ active: true, currentWindow: true }, G((tabs) => {
+        const t = tabs && tabs[0];
+        sendResponse(id, "Unpinned" + (was !== null ? " tab " + was : " (nothing was pinned)") +
+          ". Tools now act on the focused tab: " + (t ? tabTag(t) : "none found"));
+      }));
 
-  } else if (action === "screenshot") {
-    withTargetTab((tab, lostPin) => {
-      if (!tab) { sendResponse(id, null, lostPin || "no target tab found"); return; }
-      const dbg = { tabId: tab.id };
-      // Attach the DevTools debugger to THIS tab, ask its renderer to draw a
-      // frame directly (works even when the tab is hidden/background), then
-      // detach. Fall back to captureVisibleTab if the debugger can't attach.
-      chrome.debugger.attach(dbg, "1.3", () => {
-        if (chrome.runtime.lastError) {
-          const winId = pinnedWindowId !== null ? pinnedWindowId : null;
-          chrome.tabs.captureVisibleTab(winId, { format: "jpeg", quality: 80 }, (dataUrl) => {
-            if (chrome.runtime.lastError || !dataUrl) {
-              sendResponse(id, null, (chrome.runtime.lastError && chrome.runtime.lastError.message) || "capture failed");
-            } else {
-              sendResponse(id, dataUrl);
-            }
-          });
+    } else if (action === "close_tab") {
+      // With tab_id: close that tab (any tab). Without: close the pinned tab.
+      const byId = Number(params.tab_id) > 0;
+      const tabToClose = byId ? Number(params.tab_id) : pinnedTabId;
+      if (tabToClose === null) {
+        sendResponse(id, null, "close_tab: nothing pinned and no tab_id given, so nothing was closed. Use list_tabs to find a tab id.");
+      } else {
+        chrome.tabs.get(tabToClose, G((t) => {
+          if (chrome.runtime.lastError || !t) {
+            if (!byId) setPin(null, null);
+            sendResponse(id, null, "close_tab: tab " + tabToClose + " does not exist (already closed?)" + (byId ? "" : " - pin cleared") + ". Nothing was closed.");
+            return;
+          }
+          const tag = tabTag(t);
+          const wasPinned = tabToClose === pinnedTabId;
+          if (!ownTabs.has(tabToClose) && !params.eren_confirmed) {
+            sendResponse(id, null, "close_tab: " + tag + " was NOT closed: Claude did not open it, so it is Eren's tab. " +
+              "Ask him; call again with eren_confirmed=true only if he says to close it.");
+            return;
+          }
+          chrome.tabs.remove(tabToClose, G(() => {
+            if (chrome.runtime.lastError) { sendResponse(id, null, "close_tab: " + tag + " " + chrome.runtime.lastError.message); return; }
+            if (wasPinned) setPin(null, null);
+            sendResponse(id, "Closed " + tag + (wasPinned ? " and cleared the pin." : ".") +
+              (t.active ? " It was the visible tab in its window." : "") + " Ctrl+Shift+T in Opera reopens it.");
+          }));
+        }));
+      }
+
+    } else if (action === "close_window") {
+      const wid = Number(params.window_id);
+      chrome.windows.get(wid, { populate: true }, G((w) => {
+        if (chrome.runtime.lastError || !w) { sendResponse(id, null, "close_window: window " + params.window_id + " does not exist. Use list_windows for current ids. Nothing was closed."); return; }
+        const tabs = w.tabs || [];
+        const foreign = tabs.filter((t) => !ownTabs.has(t.id));
+        const names = tabs.slice(0, 5).map((t) => '"' + (t.title || "").replace(/\s+/g, " ").slice(0, 40) + '"').join(", ") + (tabs.length > 5 ? ", ..." : "");
+        if ((!ownWindows.has(wid) || foreign.length) && !params.eren_confirmed) {
+          sendResponse(id, null, "close_window: window " + wid + " (" + tabs.length + " tab(s): " + names + ") was NOT closed: " +
+            (ownWindows.has(wid) ? foreign.length + " of its tabs were not opened by Claude" : "Claude did not open it") +
+            ". Ask Eren; call again with eren_confirmed=true only if he says to close it.");
           return;
         }
-        // Tell the page it is focused + active so visibility-gated apps render
-        // their content even though the tab is in the background, then give the
-        // app a moment to redraw before we capture.
-        chrome.debugger.sendCommand(dbg, "Emulation.setFocusEmulationEnabled", { enabled: true }, () => {
-          setTimeout(() => {
-            chrome.debugger.sendCommand(dbg, "Page.captureScreenshot", { format: "jpeg", quality: 80 }, (result) => {
-              const err = chrome.runtime.lastError ? chrome.runtime.lastError.message : null;
-              chrome.debugger.detach(dbg, () => {
-                if (err || !result || !result.data) {
-                  sendResponse(id, null, err || "capture failed");
-                } else {
-                  sendResponse(id, "data:image/jpeg;base64," + result.data);
-                }
-              });
+        const hadPin = tabs.some((t) => t.id === pinnedTabId);
+        chrome.windows.remove(wid, G(() => {
+          if (chrome.runtime.lastError) { sendResponse(id, null, "close_window: " + chrome.runtime.lastError.message); return; }
+          if (hadPin) setPin(null, null);
+          sendResponse(id, "Closed window " + wid + " with " + tabs.length + " tab(s): " + names + "." +
+            (hadPin ? " It held the pinned tab, so the pin is cleared." : "") + " Ctrl+Shift+T in Opera may reopen it.");
+        }));
+      }));
+
+    } else if (action === "list_windows" || action === "list_tabs") {
+      // Window header marks: "in front now" = Opera has the screen focus;
+      // "last used" = your most recent Opera window while another app is in front.
+      const only = Number(params.window_id) > 0 ? Number(params.window_id) : null;
+      chrome.windows.getAll({ populate: true }, G((all) => {
+        chrome.windows.getLastFocused({}, G((lf) => {
+          void chrome.runtime.lastError;
+          const lastId = lf ? lf.id : null;
+          const operaInFront = all.some((w) => w.focused);
+          const wins = only ? all.filter((w) => w.id === only) : all;
+          if (only && !wins.length) { sendResponse(id, null, action + ": window " + only + " does not exist. Use list_windows for current ids."); return; }
+          const where = (w) => w.focused ? "in front now" : (w.id === lastId ? "your last-used window, Opera is NOT in front right now" : "");
+          const mark = (w) => [where(w), w.state === "minimized" ? "minimized" : "", w.incognito ? "private" : "",
+            ownWindows.has(w.id) ? "opened by Claude" : ""].filter(Boolean);
+          const head = all.length + " window(s), " + all.reduce((n, w) => n + (w.tabs || []).length, 0) + " tab(s). " +
+            (operaInFront ? "Opera is in front." : "Opera is NOT in front (Eren is in another app).") + " " +
+            (pinnedTabId === null ? "Nothing is pinned: tools act on the visible tab of the last-used window." : "Tools act on tab " + pinnedTabId + " (pinned).");
+          const lines = [head];
+          if (action === "list_windows") {
+            wins.forEach((w) => {
+              const tabs = w.tabs || [];
+              const vis = tabs.find((t) => t.active);
+              const m = mark(w);
+              lines.push("Window " + w.id + (m.length ? " [" + m.join(", ") + "]" : "") + " - " + tabs.length + " tab(s)" +
+                (vis ? ', showing "' + (vis.title || "").replace(/\s+/g, " ").slice(0, 60) + '" ' + shortUrl(vis.url || vis.pendingUrl || "") : ""));
             });
-          }, 500);
-        });
+            sendResponse(id, lines.join("\n"));
+            return;
+          }
+          const focusedId = lastId;
+          wins.forEach((w) => {
+            const tabs = w.tabs || [];
+            const m = mark(w);
+            lines.push("Window " + w.id + (m.length ? " [" + m.join(", ") + "]" : "") + " - " + tabs.length + " tab(s):");
+            tabs.forEach((t) => {
+              const flags = [];
+              if (t.active && w.id === focusedId) flags.push(w.focused ? "<- YOU ARE HERE" : "<- YOU WERE HERE (last viewed, Opera not in front)");
+              else if (t.active) flags.push("visible tab of this window");
+              if (ownTabs.has(t.id)) flags.push("opened by Claude");
+              if (t.id === pinnedTabId) flags.push("PINNED: Claude's target");
+              if (t.discarded) flags.push("sleeping");
+              if (t.audible) flags.push("playing audio");
+              if (t.pinned) flags.push("pinned in Opera");
+              lines.push("  " + t.id + ' "' + (t.title || "").replace(/\s+/g, " ").slice(0, 70) + '" ' +
+                shortUrl(t.url || t.pendingUrl || "") + (flags.length ? "  [" + flags.join(", ") + "]" : ""));
+            });
+          });
+          sendResponse(id, lines.join("\n"));
+        }));
+      }));
+
+    } else if (action === "pin_tab") {
+      const tid = Number(params.tab_id);
+      chrome.tabs.get(tid, G((t) => {
+        if (chrome.runtime.lastError || !t) { sendResponse(id, null, "pin_tab: tab " + params.tab_id + " does not exist. Use list_tabs for current ids. The pin did not change."); return; }
+        chrome.windows.getLastFocused({}, G((lf) => {
+          void chrome.runtime.lastError;
+          setPin(t.id, t.windowId);
+          const yours = t.active && lf && lf.id === t.windowId && lf.focused;
+          sendResponse(id, "Pinned existing " + tabTag(t) + ". Every tool now acts on it; your view did not change." +
+            (yours ? " WARNING: this is the tab you are looking at, so clicks and typing will happen in front of you." : "") +
+            (t.discarded ? " It is sleeping: the first command will wake it (reload)." : ""));
+        }));
+      }));
+
+    } else if (action === "focus_tab") {
+      const tid = Number(params.tab_id);
+      chrome.tabs.update(tid, { active: true }, G((t) => {
+        if (chrome.runtime.lastError || !t) { sendResponse(id, null, "focus_tab: tab " + params.tab_id + " does not exist. Use list_tabs for current ids. Nothing changed."); return; }
+        chrome.windows.update(t.windowId, { focused: true }, G(() => {
+          void chrome.runtime.lastError;
+          freshTag(t.id, (tag) => sendResponse(id, "Brought " + tag + " to the front of window " + t.windowId +
+            ". This changed what you see. The pin is unchanged (" + (pinnedTabId === null ? "nothing pinned" : "tab " + pinnedTabId) + ")."));
+        }));
+      }));
+
+    } else if (action === "navigate") {
+      onTarget((tab) => {
+        let url = String(params.url || "").trim();
+        // "localhost:8080/x" has a colon but no scheme: only "x://" or a known
+        // schemeless-colon scheme counts as already complete.
+        if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(url) && !/^(about|data|blob|view-source|mailto|javascript):/i.test(url)) {
+          // Local dev servers rarely speak https.
+          url = (/^(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(url) ? "http://" : "https://") + url;
+        }
+        const stop = waitForLoad(tab.id, 8000, G((status) => {
+          chrome.tabs.get(tab.id, G((t) => {
+            if (chrome.runtime.lastError || !t) { sendResponse(id, null, "navigate: the tab was closed while loading"); return; }
+            const landed = t.url || t.pendingUrl || "";
+            const norm = (u) => { try { const p = new URL(u); return (p.host + p.pathname).replace(/\/$/, "") + p.search; } catch (e) { return u; } };
+            let text = status === "complete" ? "Navigated, page loaded." : "Navigated, but the page is STILL LOADING after 8 s.";
+            if (norm(landed) !== norm(url)) text += " REDIRECTED: asked for " + shortUrl(url) + ", landed on " + shortUrl(landed) + ".";
+            if (status !== "complete") { reply(id, tab.id, text); return; }
+            // The browser's own error page (no connection, bad certificate, DNS) still
+            // "loads". Scripts are refused there, which is how we tell it apart.
+            withTimeout((done) => exec(tab.id, () => true, [], (ok, e) => done({ ok: ok, e: e })), 3000, G((o) => {
+              if (o && !o.ok && /chrome-error|error page/i.test(o.e || "")) {
+                text = "FAILED TO LOAD: the browser shows its error page instead of " + shortUrl(url) +
+                  " (no connection, wrong http/https, or a certificate problem). Read it with screenshot.";
+              }
+              reply(id, tab.id, text);
+            }));
+          }));
+        }));
+        chrome.tabs.update(tab.id, { url: url }, G(() => {
+          if (chrome.runtime.lastError) { stop(); fail(id, tab.id, "navigate: " + chrome.runtime.lastError.message); }
+        }));
       });
-    });
-	
-  } else if (action === "click") {
-    withTargetTab((tab, lostPin) => {
-      if (!tab) { sendResponse(id, null, lostPin || "no target tab found"); return; }
-      chrome.scripting.executeScript(
-        {
-          target: { tabId: tab.id },
-          func: clickByName,
-          args: [params.target]
-        },
-        (results) => {
-          if (chrome.runtime.lastError) {
-            sendResponse(id, null, chrome.runtime.lastError.message);
-          } else if (results && results[0] && results[0].result) {
-            const r = results[0].result;
-            if (r.clicked) sendResponse(id, r.name);
-            else sendResponse(id, null, r.reason);
-          } else {
-            sendResponse(id, null, "click failed");
-          }
-        }
-      );
-    });
 
-  } else if (action === "fill") {
-    withTargetTab((tab, lostPin) => {
-      if (!tab) { sendResponse(id, null, lostPin || "no target tab found"); return; }
-      chrome.scripting.executeScript(
-        {
-          target: { tabId: tab.id },
-          func: fillByName,
-          args: [params.target, params.value]
-        },
-        (results) => {
-          if (chrome.runtime.lastError) {
-            sendResponse(id, null, chrome.runtime.lastError.message);
-          } else if (results && results[0] && results[0].result) {
-            const r = results[0].result;
-            if (r.filled) sendResponse(id, r.name);
-            else sendResponse(id, null, r.reason);
-          } else {
-            sendResponse(id, null, "fill failed");
-          }
-        }
-      );
-    });
+    } else if (action === "get_page_text") {
+      onTarget((tab) => {
+        const read = (cb) => withTimeout((done) => exec(tab.id,
+          () => ({ text: document.body ? document.body.innerText : "", hidden: document.visibilityState !== "visible" }), [],
+          (res, err) => done({ res: res, err: err })), 5000, (o) => cb(o ? o.res : null, o ? o.err : "the page did not answer within 5 s (still loading?)"));
+        read(G((first, err) => {
+          if (!first) { fail(id, tab.id, "get_page_text: " + err); return; }
+          if (!first.hidden) { reply(id, tab.id, first.text); return; }
+          // Hidden tab: apps that render on animation frames keep the old view in
+          // the DOM until a frame is drawn. Force one, then read again.
+          flushFrame(tab.id, G(() => read(G((second) => reply(id, tab.id, (second || first).text)))));
+        }));
+      });
 
-  } else if (action === "scroll") {
-    withTargetTab((tab, lostPin) => {
-      if (!tab) { sendResponse(id, null, lostPin || "no target tab found"); return; }
-      chrome.scripting.executeScript(
-        {
-          target: { tabId: tab.id },
-          func: (direction, amount) => {
-            const step = amount && amount > 0 ? amount : Math.round(window.innerHeight * 0.9);
-            if (direction === "top") window.scrollTo(0, 0);
-            else if (direction === "bottom") window.scrollTo(0, document.body.scrollHeight);
-            else if (direction === "up") window.scrollBy(0, -step);
-            else window.scrollBy(0, step);
-            return {
-              y: Math.round(window.scrollY),
-              height: Math.round(document.body.scrollHeight),
-              viewport: Math.round(window.innerHeight)
-            };
-          },
-          args: [params.direction || "down", params.amount || 0]
-        },
-        (results) => {
+    } else if (action === "screenshot") {
+      onTarget((tab) => {
+        const dbg = { tabId: tab.id };
+        // Attach the DevTools debugger to THIS tab, ask its renderer to draw a
+        // frame directly (works even when the tab is hidden/background), then
+        // detach. Fall back to captureVisibleTab if the debugger can't attach.
+        chrome.debugger.attach(dbg, "1.3", G(() => {
           if (chrome.runtime.lastError) {
-            sendResponse(id, null, chrome.runtime.lastError.message);
-          } else if (results && results[0] && results[0].result) {
-            const r = results[0].result;
-            const atBottom = r.y + r.viewport >= r.height - 2;
-            sendResponse(id, "scrolled " + (params.direction || "down") + " - y=" + r.y + "/" + r.height + (atBottom ? " (bottom)" : ""));
-          } else {
-            sendResponse(id, null, "scroll failed");
+            const winId = pinnedWindowId !== null ? pinnedWindowId : null;
+            chrome.tabs.captureVisibleTab(winId, { format: "jpeg", quality: 80 }, G((dataUrl) => {
+              if (chrome.runtime.lastError || !dataUrl) {
+                fail(id, tab.id, "screenshot: " + ((chrome.runtime.lastError && chrome.runtime.lastError.message) || "capture failed"));
+              } else {
+                sendResponse(id, dataUrl);
+              }
+            }));
+            return;
           }
-        }
-      );
-    });
+          chrome.debugger.sendCommand(dbg, "Emulation.setFocusEmulationEnabled", { enabled: true }, G(() => {
+            setTimeout(G(() => {
+              // A tab the browser will not draw makes the capture wait forever:
+              // give up after 8 s with a reason instead of a silent timeout.
+              let settled = false;
+              const guard = setTimeout(G(() => {
+                settled = true;
+                chrome.debugger.detach(dbg, () => { void chrome.runtime.lastError; });
+                fail(id, tab.id, "screenshot: the browser did not draw this tab within 8 s (hidden or minimized window?). " +
+                  "Try new_window, or read the page with get_page_text.");
+              }), 8000);
+              chrome.debugger.sendCommand(dbg, "Page.captureScreenshot", { format: "jpeg", quality: 80 }, G((result) => {
+                if (settled) return;
+                clearTimeout(guard);
+                const err = chrome.runtime.lastError ? chrome.runtime.lastError.message : null;
+                chrome.debugger.detach(dbg, G(() => {
+                  void chrome.runtime.lastError;
+                  if (err || !result || !result.data) fail(id, tab.id, "screenshot: " + (err || "capture failed"));
+                  else sendResponse(id, "data:image/jpeg;base64," + result.data);
+                }));
+              }));
+            }), 500);
+          }));
+        }));
+      });
 
-  } else if (action === "press_key") {
-    withTargetTab((tab, lostPin) => {
-      if (!tab) { sendResponse(id, null, lostPin || "no target tab found"); return; }
-      chrome.scripting.executeScript(
-        {
-          target: { tabId: tab.id },
-          func: (key) => {
-            const el = document.activeElement || document.body;
-            const legacy = { Enter: 13, Tab: 9, Escape: 27, Backspace: 8, ArrowUp: 38, ArrowDown: 40, ArrowLeft: 37, ArrowRight: 39, " ": 32 };
-            const kc = legacy[key] || (key.length === 1 ? key.toUpperCase().charCodeAt(0) : 0);
-            const opts = { key: key, code: key === " " ? "Space" : key, keyCode: kc, which: kc, bubbles: true, cancelable: true, composed: true };
-            el.dispatchEvent(new KeyboardEvent("keydown", opts));
-            el.dispatchEvent(new KeyboardEvent("keypress", opts));
-            el.dispatchEvent(new KeyboardEvent("keyup", opts));
-            return { key: key, on: el.tagName + (el.id ? "#" + el.id : "") };
-          },
-          args: [params.key || "Enter"]
-        },
-        (results) => {
-          if (chrome.runtime.lastError) {
-            sendResponse(id, null, chrome.runtime.lastError.message);
-          } else if (results && results[0] && results[0].result) {
-            const r = results[0].result;
-            sendResponse(id, "pressed " + r.key + " on " + r.on);
+    } else if (action === "click") {
+      onTarget((tab) => {
+        // Random 0-1 s pause before the click, so clicks are not machine-regular.
+        const delay = Math.floor(Math.random() * 1001);
+        setTimeout(G(() => {
+          stateNow(tab.id, G((before) => {
+            const opened = [];
+            const onCreated = (t) => { if (t.openerTabId === tab.id) opened.push(t); };
+            chrome.tabs.onCreated.addListener(onCreated);
+            exec(tab.id, clickByName, [params.target], G((r, err) => {
+              if (err || !r || !r.clicked) {
+                chrome.tabs.onCreated.removeListener(onCreated);
+                fail(id, tab.id, "click: " + (err || (r && r.reason) || "no result from the page"));
+                return;
+              }
+              setTimeout(G(() => {
+                stateNow(tab.id, G((after) => {
+                  chrome.tabs.onCreated.removeListener(onCreated);
+                  chrome.tabs.get(tab.id, G((tabNow) => {
+                    void chrome.runtime.lastError;
+                    const lines = ["Clicked " + r.hit + " (tier " + r.tier + ") after a random " + delay + " ms pause."];
+                    if (r.onTop) lines.push("WARNING: another element was on top of the target, so the click went to " + r.onTop +
+                      ". This is often a MISS (a sticky bar or overlay). Check the result.");
+                    if (r.focus) lines.push("Focused " + r.focus + ". If nothing opened, press_key(\"Enter\") next.");
+                    lines.push(changeReport(before, after, tabNow, "0.5 s", true));
+                    if (opened.length) lines.push("Opened " + opened.length + " new tab(s): " +
+                      opened.map((t) => t.id + " " + shortUrl(t.pendingUrl || t.url || "")).join(", ") + " (not pinned).");
+                    reply(id, tab.id, lines.join("\n"));
+                  }));
+                }));
+              }), 500);
+            }));
+          }));
+        }), delay);
+      });
+
+    } else if (action === "fill") {
+      onTarget((tab) => {
+        const delay = Math.floor(Math.random() * 1001);   // same random 0-1 s pause as click
+        setTimeout(G(() => exec(tab.id, fillByName, [params.target, params.value], G((r, err) => {
+          if (err || !r || !r.filled) { fail(id, tab.id, "fill: " + (err || (r && r.reason) || "no result from the page") + " (after a random " + delay + " ms pause)"); return; }
+          const field = r.kind + ' "' + r.name + '" (' + r.how + ")";
+          let text;
+          if (!r.stillInPage) text = "Filled " + field + ", but the field was removed from the page within 0.3 s, so the value could not be confirmed.";
+          else if (r.confirmed) text = "Filled " + field + ". Read back 0.3 s later: " + (r.password ? "value matches (password, not shown)." : "value matches.");
+          else text = "MISMATCH: filled " + field + ", but 0.3 s later the field holds " +
+            (r.password ? "a different value (password, not shown)" : '"' + r.now + '"') + ". The page rejected or rewrote the value.";
+          reply(id, tab.id, text + " (Filled after a random " + delay + " ms pause.)");
+        }))), delay);
+      });
+
+    } else if (action === "scroll") {
+      onTarget((tab) => {
+        const dir = params.direction || "down";
+        if (!["up", "down", "top", "bottom"].includes(dir)) {
+          fail(id, tab.id, 'scroll: direction must be "up", "down", "top" or "bottom", got "' + dir + '". Nothing moved.');
+          return;
+        }
+        const waitMs = Math.max(0, Math.min(Number(params.wait_ms) || 0, 5000));
+        exec(tab.id, scrollInPage, [dir, params.amount || 0, params.selector || ""], G((r, err) => {
+          if (err || !r) { fail(id, tab.id, "scroll: " + (err || "no result from the page")); return; }
+          if (r.error) { fail(id, tab.id, "scroll: " + r.error); return; }
+          // A hidden tab gets no scroll events until a frame is drawn, so a lazy list
+          // (Discord) never learns it reached the top. Draw one now, wait, draw again.
+          const pump = (cb) => (r.hidden ? flushFrame(tab.id, cb) : cb());
+          if (!waitMs) { pump(G(() => report(r, null))); return; }
+          pump(G(() => setTimeout(G(() => pump(G(() =>
+            withTimeout((done) => exec(tab.id, readScrollBox, [], done), 3000, G((s) => report(r, s)))))), waitMs)));
+        }));
+        const report = (r, s) => {
+          r.waited = s ? waitMs : 0;
+          r.settled = s ? s.top : r.after;
+          r.height1 = s ? s.height : r.height0;
+          const lines = ["Scroll " + dir + " on " + r.target + " - " + r.how + "."];
+          if (r.hidden) lines.push("(Background tab: frames were forced so the page sees the scroll.)");
+          if (waitMs && !s) lines.push("Could not re-read the scroll box after the wait (the page may have re-rendered it).");
+          const maxNow = r.height0 - r.view;
+          if (r.after !== r.before) {
+            lines.push("Moved: scrollTop " + r.before + " -> " + r.after + " (max " + maxNow + ", visible " + r.view + "px of " + r.height0 + "px).");
           } else {
-            sendResponse(id, null, "press_key failed");
+            const why = (dir === "up" || dir === "top") && r.before <= 0 ? "already at the top"
+              : (dir === "down" || dir === "bottom") && r.before >= maxNow - 1 ? "already at the bottom"
+              : "the element refused the new position (the page may block or override scrolling)";
+            lines.push("DID NOT MOVE: " + why + ". scrollTop stays " + r.before + " (max " + maxNow + ").");
           }
-        }
-      );
-    });
+          if (r.waited) {
+            const grew = r.height1 - r.height0;
+            lines.push("After waiting " + r.waited + " ms: scrollTop " + r.settled + ", content " + r.height0 + " -> " + r.height1 + "px" +
+              (grew > 0 ? " (" + grew + "px of new content loaded)." : grew < 0 ? " (content shrank)." : " (no new content loaded)."));
+          } else if (r.height1 !== r.height0) {
+            lines.push("Content size changed right away: " + r.height0 + " -> " + r.height1 + "px.");
+          }
+          const maxEnd = r.height1 - r.view;
+          const pos = r.waited ? r.settled : r.after;
+          if (pos <= 0) lines.push("Now at the TOP.");
+          else if (pos >= maxEnd - 1) lines.push("Now at the BOTTOM.");
+          r.notes.forEach((n) => lines.push(n.charAt(0).toUpperCase() + n.slice(1) + "."));
+          reply(id, tab.id, lines.join("\n"));
+        };
+      });
 
-  } else {
-    sendResponse(id, null, "unknown action: " + action);
+    } else if (action === "press_key") {
+      onTarget((tab) => {
+        const key = params.key || "Enter";
+        const delay = Math.floor(Math.random() * 1001);   // same random 0-1 s pause as click
+        setTimeout(G(() => stateNow(tab.id, G((before) => {
+          exec(tab.id, pressKeyInPage, [key], G((r, err) => {
+            if (err || !r) { fail(id, tab.id, "press_key: " + (err || "no result from the page")); return; }
+            setTimeout(G(() => {
+              stateNow(tab.id, G((after) => {
+                chrome.tabs.get(tab.id, G((tabNow) => {
+                  void chrome.runtime.lastError;
+                  const lines = ["Sent " + r.key + " to " + r.on + " after a random " + delay + " ms pause" +
+                    (r.handled ? " (a page handler called preventDefault, so it reacted)." : ".")];
+                  lines.push(changeReport(before, after, tabNow, "0.5 s"));
+                  lines.push("Note: this is a synthetic key. Only the page's own key handlers see it; browser defaults " +
+                    "(scrolling, PageUp/PageDown, Tab focus moves, form submit) do not run. Use scroll to scroll.");
+                  reply(id, tab.id, lines.join("\n"));
+                }));
+              }));
+            }), 500);
+          }));
+        }))), delay);
+      });
+
+    } else {
+      sendResponse(id, null, "unknown action: " + action + " (the extension may be older than the server: reload it at opera://extensions)");
+    }
+  } catch (e) {
+    fail(id, currentTab, action + " crashed inside the extension: " + errMsg(e));
   }
 }
 

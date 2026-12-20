@@ -24,12 +24,17 @@ Claude Code --stdio--> server.py --ws:7866--> relay.py <--ws:7865-- Opera extens
 | `screenshot` | Captures the visible tab as a JPEG |
 | `click` | Clicks a link or button by its accessible name |
 | `fill` | Types into an input, textarea or rich-text editor by its accessible name |
-| `scroll` | Scrolls to load lazy content: feeds, comments, "load more" |
+| `scroll` | Scrolls the page or an inner scroll box (chat lists, panels); `selector` picks a box, `wait_ms` waits for lazy content |
 | `press_key` | Presses a key, for example Enter to submit a search box after `fill` |
-| `pin_new_tab` | Opens a background tab and points every tool at it, so your own tab is never touched |
-| `pin_new_window` | Same, in a separate window; needed for screenshots |
+| `new_tab` | Opens a background tab and points every tool at it, so your own tab is never touched |
+| `new_window` | Same, in a separate window; needed for screenshots |
+| `list_windows` | One line per window, marks which is in front and which Claude opened |
+| `list_tabs` | Every tab (or one window's), marks the tab you are on and the pinned one |
+| `pin_tab` | Points every tool at one of your existing tabs without switching your view |
+| `focus_tab` | Brings a tab to the front (changes what you see) |
 | `unpin` | Goes back to acting on the focused tab |
-| `close_tab` | Closes the pinned tab when the task is done |
+| `close_tab` | Closes the pinned tab, or a tab by id; refuses tabs Claude did not open unless you confirmed |
+| `close_window` | Closes a window by id; same refusal rule |
 
 `click` and `fill` find elements by accessible name (label, aria-label, placeholder, name) and look inside open shadow DOM.
 

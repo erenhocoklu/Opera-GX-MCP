@@ -62,7 +62,7 @@ async def send_command(action, params=None, timeout=10):
     relay = state["relay"]
     relay_loop = state["relay_loop"]
     if not relay:
-        raise ConnectionError("not connected to relay (is relay.py running?)")
+        raise ConnectionError("not connected to the relay. Start it: Start-ScheduledTask -TaskName opera-mcp-relay")
     if not relay_loop:
         raise ConnectionError("relay thread not started")
 
@@ -88,128 +88,174 @@ async def send_command(action, params=None, timeout=10):
     return result
 
 
+async def run(action, params=None, timeout=10):
+    """Every tool goes through here, so every failure has the same shape and a
+    reason: a tool error that starts with the tool name, never an empty one."""
+    try:
+        result = await send_command(action, params, timeout)
+    except (asyncio.TimeoutError, TimeoutError):
+        raise RuntimeError(f"{action} FAILED: no reply from the Opera extension within {timeout}s. "
+                           "It may have crashed mid-command, or Opera is busy. Run ping to check the connection.")
+    except ConnectionError as e:
+        raise RuntimeError(f"{action} FAILED: {e}")
+    data = result.get("data")
+    if data is None or data == "":
+        raise RuntimeError(f"{action} FAILED: the extension replied with nothing.")
+    return data
+
+
 mcp = FastMCP("opera-mcp")
 
 
 @mcp.tool()
 async def ping() -> str:
     """Pings the Opera GX extension and returns its response."""
-    try:
-        result = await send_command("ping")
-        return result.get("data", "no response")
-    except ConnectionError as e:
-        return f"error: {e}"
+    return await run("ping")
 
 
 @mcp.tool()
 async def navigate(url: str) -> str:
-    """Navigates the active Opera GX tab to the given URL."""
-    result = await send_command("navigate", {"url": url})
-    return result.get("data", "no response")
+    """Navigates the pinned tab (or the active tab if nothing is pinned) to `url`
+    and waits up to 8 s for it to load. The reply starts with the tab it used and
+    says if the page is still loading or REDIRECTED somewhere else."""
+    return await run("navigate", {"url": url}, timeout=15)
 
 
 @mcp.tool()
 async def get_page_text() -> str:
-    """Returns the text content of the active Opera GX tab (or the pinned tab).
-    On a hidden/background tab it forces one redraw first, so the text matches
-    what a click just changed."""
-    result = await send_command("get_page_text")
-    return result.get("data", "no response")
+    """Returns the text of the pinned tab (or the active tab), first line = the
+    tab it read. On a hidden/background tab it forces one redraw first, so the
+    text matches what a click just changed."""
+    return await run("get_page_text", timeout=15)
 
 
 @mcp.tool()
 async def screenshot() -> Image:
-    """Captures the visible area of the active Opera GX tab as a JPEG image."""
-    result = await send_command("screenshot")
-    data_url = result.get("data", "")
+    """Captures the pinned tab (or the active tab) as a JPEG. Works on background
+    tabs too, but apps that only draw while visible may show an empty shell."""
+    data_url = await run("screenshot", timeout=15)
     b64 = data_url.split(",", 1)[1]   # strip the "data:image/jpeg;base64," prefix
     return Image(data=base64.b64decode(b64), format="jpeg")
 
+
 @mcp.tool()
 async def click(target: str) -> str:
-    """Clicks a visible element by name, case-insensitive. First hit wins:
-    1 link/button/role=button, exact name; 2 role=tab/menuitem/option/link/
-    checkbox, [tabindex] or [onclick], exact; 3 exact visible text that looks
-    clickable (pointer cursor or inside a clickable element); 4 link/button/
-    role=button, substring; 5 any exact visible text. Returns what was hit,
-    e.g. 'span "Past due" (tier 3)' - check it to catch a wrong hit.
-    Text tiers (3, 5) click like a real mouse and focus the nearest focusable
-    ancestor ('-> focus: ...'). If a card or list item does not react, call
-    press_key("Enter") right after: it lands on that focused element.
-    To see the result, call get_page_text: it redraws a background tab first,
-    so no screenshot is needed."""
-    try:
-        result = await send_command("click", {"target": target})
-        return f"clicked: {result.get('data')}"
-    except ConnectionError as e:
-        return f"could not click: {e}"
+    """Clicks a visible element by name, case-insensitive, after a random 0-1 s
+    pause. First hit wins: 1 link/button/role=button, exact name; 2 role=tab/
+    menuitem/option/link/checkbox, [tabindex] or [onclick], exact; 3 exact
+    visible text that looks clickable; 4 link/button, substring; 5 any exact
+    visible text. The reply says what was hit, warns when another element was
+    on top (often a MISS), and reports what changed 0.5 s later (URL, title,
+    page text, focus, new tabs) or NO CHANGE SEEN. If a card did not react and
+    the reply says "Focused ...", call press_key("Enter") next."""
+    return await run("click", {"target": target}, timeout=15)
+
 
 @mcp.tool()
 async def fill(target: str, value: str) -> str:
-    """Fills the first visible text input or textarea whose accessible name
-    matches `target` - exact match first, then substring, case-insensitive -
-    with `value`. Uses a React/Vue-safe native setter plus input/change events.
-    Scope: text-type <input> and <textarea> only."""
-    try:
-        result = await send_command("fill", {"target": target, "value": value})
-        return f"filled: {result.get('data')}"
-    except ConnectionError as e:
-        return f"could not fill: {e}"
+    """Waits a random 0-1 s, then fills the first visible text input, textarea or rich-text editor whose
+    accessible name matches `target` (exact first, then substring). Reads the
+    field back 0.3 s later: the reply says "value matches" or MISMATCH with what
+    the field holds. Password values are never echoed."""
+    return await run("fill", {"target": target, "value": value})
+
 
 @mcp.tool()
-async def pin_new_tab(url: str = "about:blank") -> str:
-    """PREFERRED way to open a working tab. Opens a NEW background tab in Eren's
-    CURRENT Opera window and pins it as the target for navigate/get_page_text/
-    click/fill. It never switches his active tab, so he keeps working undisturbed
-    in his own browser. Use this BY DEFAULT for hands-off tasks. Downside:
-    screenshot does NOT work on a background tab - if you must screenshot the page,
-    use pin_new_window instead. Call close_tab when the task is done to clean up."""
-    result = await send_command("pin_new_tab", {"url": url})
-    return result.get("data", "no response")
+async def new_tab(url: str = "about:blank") -> str:
+    """PREFERRED way to open a working tab: a NEW background tab in Eren's current
+    Opera window, pinned as the target for every other tool. Never switches his
+    active tab. Waits up to 8 s for the page to load. Call close_tab when done."""
+    return await run("new_tab", {"url": url}, timeout=15)
+
 
 @mcp.tool()
-async def pin_new_window(url: str = "about:blank") -> str:
-    """Opens a NEW separate Opera window and pins its tab. Use this ONLY when you
-    need to screenshot the pinned page (a background tab cannot be screenshotted),
-    or when Eren explicitly asks for a separate window. Eren PREFERS pin_new_tab
-    (his own window, no visible extra tab) - do NOT use pin_new_window by default.
-    Keep the window non-minimized for screenshots. Call close_tab when done."""
-    result = await send_command("pin_new_window", {"url": url})
-    return result.get("data", "no response")
+async def new_window(url: str = "about:blank") -> str:
+    """Opens a NEW separate Opera window (a separate browsing session, same logins)
+    and pins its tab. Only when Eren asks for a separate window, or when a page
+    only draws while visible on screen. Eren PREFERS new_tab. close_window or
+    close_tab when done."""
+    return await run("new_window", {"url": url}, timeout=15)
+
 
 @mcp.tool()
-async def close_tab() -> str:
-    """Closes the currently pinned tab (the one you opened via pin_new_tab or
-    pin_new_window) and clears the pin. Call this when you have FINISHED the task
-    in that tab, to clean up after yourself instead of leaving tabs open."""
-    result = await send_command("close_tab", {})
-    return result.get("data", "no response")
-    
+async def close_tab(tab_id: int = 0, eren_confirmed: bool = False) -> str:
+    """Without tab_id: closes the pinned tab - call it when you have FINISHED the
+    task. With tab_id (from list_tabs): closes that tab. A tab Claude did not open
+    is refused unless eren_confirmed=true, which you may set ONLY when Eren
+    explicitly said to close that tab. The reply names what was closed."""
+    return await run("close_tab", {"tab_id": tab_id, "eren_confirmed": eren_confirmed})
+
+
+@mcp.tool()
+async def close_window(window_id: int, eren_confirmed: bool = False) -> str:
+    """Closes an Opera window (id from list_windows) with all its tabs. A window
+    Claude did not open, or one holding tabs Claude did not open, is refused
+    unless eren_confirmed=true, which you may set ONLY when Eren explicitly said
+    to close it. The reply names the window's tabs either way."""
+    return await run("close_window", {"window_id": window_id, "eren_confirmed": eren_confirmed})
+
+
+@mcp.tool()
+async def list_windows() -> str:
+    """One line per Opera window: id, tab count, the tab it shows, and marks:
+    "in front now" (Opera has the screen), "last-used, Opera NOT in front" (Eren
+    is in another app), "opened by Claude". Window/tab titles are Eren's private
+    data: use what the task needs, do not repeat the list to him unasked."""
+    return await run("list_windows")
+
+
+@mcp.tool()
+async def list_tabs(window_id: int = 0) -> str:
+    """Every tab (or only window_id's tabs): id, title, URL, and marks:
+    YOU ARE HERE (Opera in front) / YOU WERE HERE (last viewed, Opera not in
+    front), PINNED (Claude's target), opened by Claude, sleeping, audio.
+    Titles are Eren's private data: do not repeat the list to him unasked."""
+    return await run("list_tabs", {"window_id": window_id})
+
+
+@mcp.tool()
+async def pin_tab(tab_id: int) -> str:
+    """Pins one of Eren's EXISTING tabs (id from list_tabs) as the target for every
+    other tool, without switching his view. Warns if it is the tab he is looking
+    at. Read it (get_page_text) before any click. unpin or new_tab to move on."""
+    return await run("pin_tab", {"tab_id": tab_id})
+
+
+@mcp.tool()
+async def focus_tab(tab_id: int) -> str:
+    """Brings a tab (id from list_tabs) to the front of its window and focuses the
+    window. This CHANGES WHAT EREN SEES: only when he asks, or to make a page
+    draw for a screenshot. Does not change the pin."""
+    return await run("focus_tab", {"tab_id": tab_id})
+
+
 @mcp.tool()
 async def unpin() -> str:
     """Clears the pinned target. All tools go back to acting on the focused
-    window's active tab (the original follow-me behavior)."""
-    result = await send_command("unpin", {})
-    return result.get("data", "no response")
+    window's active tab; the reply names that tab."""
+    return await run("unpin")
+
 
 @mcp.tool()
-async def scroll(direction: str = "down", amount: int = 0) -> str:
-    """Scrolls the active/pinned Opera tab. direction: "down" (default), "up",
-    "top", or "bottom". `amount` is optional pixels for up/down (defaults to about
-    one viewport). Use to load lazy content - comment sections, infinite feeds,
-    "load more" buttons - that only appears as you scroll toward it."""
-    result = await send_command("scroll", {"direction": direction, "amount": amount})
-    return result.get("data", "no response")
+async def scroll(direction: str = "down", amount: int = 0, selector: str = "", wait_ms: int = 0) -> str:
+    """Scrolls the pinned tab. direction: "down" (default), "up", "top", "bottom".
+    `amount`: pixels for up/down (default about one screen). If the page itself
+    does not scroll (Discord, Gmail, Slack), it scrolls the largest visible
+    inner scroll box instead; `selector` (CSS) picks a box yourself. `wait_ms`
+    (max 5000) waits after scrolling so lazy lists can load: use ~1000 on chat
+    apps, then call again to go further. The reply names what scrolled and why,
+    scrollTop before/after, what loaded, or DID NOT MOVE with the reason."""
+    return await run("scroll", {"direction": direction, "amount": amount,
+                                "selector": selector, "wait_ms": wait_ms}, timeout=15)
 
 
 @mcp.tool()
 async def press_key(key: str = "Enter") -> str:
-    """Dispatches a keyboard key to the focused element in the active/pinned tab.
-    Common keys: "Enter" (submit a chat/search box), "Tab", "Escape", "Backspace",
-    "ArrowUp"/"ArrowDown"/"ArrowLeft"/"ArrowRight". Use after `fill` to submit an
-    input that sends on Enter (the field stays focused after fill)."""
-    result = await send_command("press_key", {"key": key})
-    return result.get("data", "no response")
+    """Waits a random 0-1 s, then sends a key ("Enter", "Tab", "Escape", "Backspace", arrows, letters) to the
+    focused element and reports what changed 0.5 s later. It is a synthetic key:
+    page handlers see it (Enter after fill sends many chat boxes), but browser
+    defaults such as scrolling or PageUp never run. Use scroll to scroll."""
+    return await run("press_key", {"key": key}, timeout=15)
 
 
 if __name__ == "__main__":
