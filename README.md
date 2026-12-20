@@ -67,4 +67,11 @@ Works well on normal, labelled inputs and buttons. It struggles with icon-only b
 
 ## Security
 
-This drives your real browser as you: anything Claude does, it does with your logged-in accounts. The relay listens on localhost without authentication, so any program on your machine can send it commands while it runs. Use it only on a machine you trust, and stop the relay when you are not using it.
+This drives your real browser as you: anything Claude does, it does with your logged-in accounts. So the relay guards both of its ports (localhost only):
+
+- **Port 7866 (commands)** needs a secret token. The relay creates a random one on first start in `%LOCALAPPDATA%\opera-mcp\relay.token`, and `server.py` reads it from there. Any connection that carries a browser `Origin` header is refused, so a web page open in any tab cannot send commands, even if it guesses the port.
+- **Port 7865 (extension)** accepts only a browser-extension origin, and only the first one it sees, which it saves to `extension.origin`. A web page cannot pose as the extension to receive Claude's commands or feed it fake page text.
+
+Every refusal is logged by the relay with its reason. If you reinstall the extension (new id), delete `extension.origin` and restart the relay.
+
+What this does not stop: a program already running as your Windows user can read the token file. Use it only on a machine you trust.

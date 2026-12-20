@@ -17,14 +17,80 @@ Run this ONCE, leave it running:
     .venv\\Scripts\\python.exe relay.py
 """
 import asyncio
+import hmac
 import json
+import os
+import secrets
 import sys
 import time
+from http import HTTPStatus
 import websockets
 
 # Default websockets max frame is 1 MB. A base64 screenshot can exceed that and
 # the frame gets rejected mid-flight, which looks like a hang. Raise it.
 MAX_SIZE = 16 * 1024 * 1024
+
+# --- Security (2026-12-20) -------------------------------------------------
+# Both ports listen on loopback only, but any local program and any web page
+# open in a browser could connect (browsers do not block WebSockets to
+# localhost the way they block fetch). So:
+#  7866 (MCP clients): must send "Authorization: Bearer <token>"; the token is a
+#        random secret in a file under the user's profile. Any connection with
+#        an Origin header (= opened by a web page) is refused outright.
+#  7865 (extension): Origin must be a browser-extension origin, and only the
+#        first one ever seen (saved to extension.origin). A web page posing as
+#        the extension would otherwise receive Claude's commands and could feed
+#        it fake page text.
+HOME = os.environ.get("OPERA_MCP_HOME") or os.path.join(
+    os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "opera-mcp")
+TOKEN_FILE = os.path.join(HOME, "relay.token")
+ORIGIN_FILE = os.path.join(HOME, "extension.origin")
+EXT_PORT = int(os.environ.get("OPERA_MCP_EXT_PORT", "7865"))
+CLIENT_PORT = int(os.environ.get("OPERA_MCP_CLIENT_PORT", "7866"))
+WEB_SCHEMES = ("http:", "https:", "file:", "null", "data:", "blob:")
+
+
+def load_token():
+    os.makedirs(HOME, exist_ok=True)
+    if not os.path.exists(TOKEN_FILE):
+        with open(TOKEN_FILE, "w") as f:
+            f.write(secrets.token_urlsafe(32))
+        log(f"created a new token in {TOKEN_FILE}")
+    with open(TOKEN_FILE) as f:
+        return f.read().strip()
+
+
+def deny(connection, status, why, port):
+    log(f"REFUSED on {port}: {why}")
+    return connection.respond(status, f"opera-mcp relay refused: {why}\n")
+
+
+def check_client(connection, request):
+    origin = request.headers.get("Origin")
+    if origin is not None:
+        return deny(connection, HTTPStatus.FORBIDDEN, f"browser origin {origin!r} (web pages may not command the relay)", CLIENT_PORT)
+    auth = request.headers.get("Authorization", "")
+    given = auth[7:] if auth.startswith("Bearer ") else ""
+    if not given or not hmac.compare_digest(given, TOKEN):
+        return deny(connection, HTTPStatus.UNAUTHORIZED, "missing or wrong token", CLIENT_PORT)
+    return None
+
+
+def check_extension(connection, request):
+    origin = (request.headers.get("Origin") or "").strip()
+    if not origin or origin.lower().startswith(WEB_SCHEMES) or "://" not in origin:
+        return deny(connection, HTTPStatus.FORBIDDEN, f"origin {origin or 'none'!r} is not a browser extension", EXT_PORT)
+    if os.path.exists(ORIGIN_FILE):
+        with open(ORIGIN_FILE) as f:
+            pinned = f.read().strip()
+        if origin != pinned:
+            return deny(connection, HTTPStatus.FORBIDDEN, f"extension {origin!r} is not the pinned one ({pinned}); "
+                        f"delete {ORIGIN_FILE} to re-pin", EXT_PORT)
+    else:
+        with open(ORIGIN_FILE, "w") as f:
+            f.write(origin)
+        log(f"pinned the extension origin {origin} (first one seen) in {ORIGIN_FILE}")
+    return None
 
 extension = None      # the ONE extension WebSocket connection (or None)
 clients = {}          # request_id -> the MCP client WebSocket that asked
@@ -102,13 +168,17 @@ async def main():
     # Single-instance guard: if the ports are already bound, another relay is
     # running. Exit cleanly with a clear message instead of crashing on the
     # swallowed OSError that cost us hours last time.
+    global TOKEN
+    TOKEN = load_token()
     try:
-        ext_server = await websockets.serve(handle_extension, "localhost", 7865, max_size=MAX_SIZE)
-        mcp_server = await websockets.serve(handle_client, "localhost", 7866, max_size=MAX_SIZE)
+        ext_server = await websockets.serve(handle_extension, "localhost", EXT_PORT, max_size=MAX_SIZE,
+                                            process_request=check_extension)
+        mcp_server = await websockets.serve(handle_client, "localhost", CLIENT_PORT, max_size=MAX_SIZE,
+                                            process_request=check_client)
     except OSError as e:
         log(f"could not bind ports - relay already running? exiting. ({e})")
         return
-    log("listening: extension on 7865, mcp clients on 7866")
+    log(f"listening: extension on {EXT_PORT}, mcp clients on {CLIENT_PORT} (token + origin checks on)")
     # Block forever - keep both servers alive.
     await asyncio.Future()
 

@@ -8,7 +8,21 @@ import uuid
 import websockets
 from mcp.server.fastmcp import FastMCP, Image
 
-RELAY_URL = "ws://localhost:7866"
+import os as _os
+CLIENT_PORT = int(_os.environ.get("OPERA_MCP_CLIENT_PORT", "7866"))
+RELAY_URL = f"ws://localhost:{CLIENT_PORT}"
+# The relay refuses clients without this token (see relay.py, Security).
+_HOME = _os.environ.get("OPERA_MCP_HOME") or _os.path.join(
+    _os.environ.get("LOCALAPPDATA") or _os.path.expanduser("~"), "opera-mcp")
+TOKEN_FILE = _os.path.join(_HOME, "relay.token")
+
+
+def read_token():
+    try:
+        with open(TOKEN_FILE) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
 # Must match the relay's max frame size so screenshots are not rejected mid-flight.
 MAX_SIZE = 16 * 1024 * 1024
 
@@ -37,8 +51,11 @@ def start_relay_thread():
         async def connect_forever():
             while True:
                 try:
-                    async with websockets.connect(RELAY_URL, max_size=MAX_SIZE) as ws:
+                    token = read_token()  # re-read each try: the relay may create it later
+                    async with websockets.connect(RELAY_URL, max_size=MAX_SIZE,
+                                                  additional_headers={"Authorization": f"Bearer {token}"}) as ws:
                         state["relay"] = ws
+                        state["relay_err"] = ""
                         log("connected to relay")
                         async for raw in ws:
                             data = json.loads(raw)
@@ -48,6 +65,7 @@ def start_relay_thread():
                                 future, caller_loop = entry
                                 caller_loop.call_soon_threadsafe(future.set_result, data)
                 except Exception as e:
+                    state["relay_err"] = str(e)
                     log(f"relay connection lost ({e}), retrying in 2s")
                 finally:
                     state["relay"] = None
@@ -158,14 +176,20 @@ async def _health() -> str:
     # 2. Relay
     if not state["relay"]:
         ok = False
-        if port_open(7866):
-            lines.append("X relay: port 7866 is up but this server is not connected yet (it retries every 2 s). FIX: call ping again in 3 s.")
+        err = state.get("relay_err", "")
+        if port_open(CLIENT_PORT) and ("401" in err or "403" in err):
+            why = "no token file" if not read_token() else "the token does not match"
+            lines.append(f"X relay: refused this server ({why}; HTTP {'401' if '401' in err else '403'}). Token file: {TOKEN_FILE}. "
+                         "FIX: the relay writes it on start; if the relay is the old build without auth, or the file was "
+                         "replaced, restart the relay task: Stop-ScheduledTask then Start-ScheduledTask -TaskName opera-mcp-relay.")
+        elif port_open(CLIENT_PORT):
+            lines.append(f"X relay: port {CLIENT_PORT} is up but this server is not connected yet (it retries every 2 s). FIX: call ping again in 3 s.")
         else:
-            lines.append("X relay: not running (nothing on port 7866). FIX: Start-ScheduledTask -TaskName opera-mcp-relay "
+            lines.append(f"X relay: not running (nothing on port {CLIENT_PORT}). FIX: Start-ScheduledTask -TaskName opera-mcp-relay "
                          "(it also re-fires every 5 min). Do not start relay.py by hand.")
         lines.append("- extension: not checked (needs the relay).")
         return "PING: BROKEN\n" + "\n".join(lines)
-    lines.append("OK relay: connected on 7866.")
+    lines.append(f"OK relay: connected on {CLIENT_PORT} with the token.")
     # 3. Extension
     try:
         res = await send_command("ping", {}, timeout=5)
@@ -178,7 +202,9 @@ async def _health() -> str:
         err = res["error"]
         if "no extension" in err:
             lines.append("X extension: Opera is not connected to the relay. FIX: open Opera GX; the extension reconnects "
-                         "within ~30 s. Still down after a minute: opera://extensions -> the reload icon on Opera MCP Bridge.")
+                         "within ~30 s. Still down after a minute: opera://extensions -> the reload icon on Opera MCP Bridge. "
+                         "If the extension was REINSTALLED (new id), the relay refuses it: delete "
+                         f"{_os.path.join(_HOME, 'extension.origin')} and restart the relay task.")
         else:
             lines.append(f"X extension: {err}. FIX: opera://extensions -> the reload icon on Opera MCP Bridge (not its DevTools).")
         return "PING: BROKEN\n" + "\n".join(lines)
