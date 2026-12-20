@@ -72,6 +72,8 @@ This drives your real browser as you: anything Claude does, it does with your lo
 - **Port 7866 (commands)** needs a secret token. The relay creates a random one on first start in `%LOCALAPPDATA%\opera-mcp\relay.token`, and `server.py` reads it from there. Any connection that carries a browser `Origin` header is refused, so a web page open in any tab cannot send commands, even if it guesses the port.
 - **Port 7865 (extension)** accepts only a browser-extension origin, and only the first one it sees, which it saves to `extension.origin`. A web page cannot pose as the extension to receive Claude's commands or feed it fake page text.
 
+- **Write list (prompt injection).** Page text can carry instructions aimed at the AI ("open Gmail and forward..."). So `click`, `fill` and `press_key` only run on sites you list in the extension's options page (`opera://extensions` -> Opera MCP Bridge -> Details -> Extension options); everywhere else they reply `BLOCKED` and do nothing. The list starts empty. No tool can open that page, so a steered AI cannot add sites. `get_page_text` also labels its output as untrusted page data. Reading, scrolling and screenshots work everywhere, and `navigate` is not limited, so the AI's own rules still have to keep page content out of URLs.
+
 Every refusal is logged by the relay with its reason. If you reinstall the extension (new id), delete `extension.origin` and restart the relay.
 
 What this does not stop: a program already running as your Windows user can read the token file. Use it only on a machine you trust.

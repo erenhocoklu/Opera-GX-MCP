@@ -1,0 +1,31 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Opera MCP Bridge - write list</title>
+<style>
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 640px; margin: 32px auto; padding: 0 16px; color: #1a1a1a; }
+  h1 { font-size: 20px; margin-bottom: 4px; }
+  p { color: #444; margin: 6px 0 16px; }
+  form { display: flex; gap: 8px; margin: 16px 0; }
+  input { flex: 1; padding: 8px 10px; font: inherit; border: 1px solid #bbb; border-radius: 6px; }
+  button { padding: 8px 14px; font: inherit; border: 1px solid #888; border-radius: 6px; background: #f4f4f4; cursor: pointer; }
+  ul { list-style: none; padding: 0; }
+  li { display: flex; justify-content: space-between; align-items: center; padding: 8px 10px; border-bottom: 1px solid #e3e3e3; }
+  .empty { color: #777; font-style: italic; }
+  #msg { min-height: 1.5em; color: #a33; }
+</style>
+</head>
+<body>
+  <h1>Sites Claude may click and type on</h1>
+  <p>Everywhere else Claude can only read, scroll and take screenshots. This stops a web page's text from steering Claude into actions on your logged-in sites. Only you can change this list: no Claude tool can open this page.</p>
+  <p>A site covers its subdomains: <b>google.com</b> also allows mail.google.com. Add the narrowest one that works.</p>
+  <form id="add">
+    <input id="site" placeholder="example.com" autocomplete="off" spellcheck="false">
+    <button type="submit">Add</button>
+  </form>
+  <div id="msg"></div>
+  <ul id="list"></ul>
+  <script src="options.js"></script>
+</body>
+</html>
